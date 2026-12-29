@@ -2,246 +2,246 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/ui/BasedButtonSprite.hpp>
-#include <chrono>
-#include <cmath>
-#include <unordered_set>
+#include <algorithm>
+#include <bit>
 
 using namespace geode::prelude;
 
-// Busca em profundidade: joga, e ao morrer troca a decisao mais recente
-// ainda nao testada. Estados ja explorados sao descartados.
-struct Node { bool hold; bool tried; };
+// Bot preditivo: a cada poucos passos, simula o futuro num jogador invisivel
+// e so muda o plano se o atual for morrer. Nao grava nada e nao precisa morrer.
+// Limites: nao preve orbs, pads, portais, slopes, dual nem objetos moveis.
+namespace bot {
+    constexpr int SEGMENTS = 8, SEG_LEN = 18, HORIZON = SEGMENTS * SEG_LEN;
 
-struct Bot {
-    std::vector<Node> path;
-    std::unordered_set<size_t> seen;
-    int tick = 0, fresh = 0, step = 4, attempts = 0;
-    float best = 0, fine = 1;
-    bool dead = false, held = false, injecting = false, used = false, stuck = false;
+    PlayerObject* fake = nullptr;
+    std::vector<GameObject*> objects; // solidos e perigos, ordenados por X
+    std::vector<unsigned> masks;      // planos, do mais simples ao mais complexo
+    unsigned plan = 0;
+    int age = 0;                      // quantos passos do plano ja foram usados
+    bool fakeDead = false, held = false, injecting = false, used = false;
+    float dt = 0.25f;
 
-    static bool on() { return Mod::get()->getSavedValue<bool>("enabled", false); }
+    bool on() { return Mod::get()->getSavedValue<bool>("enabled", false); }
 
-    static bool active() {
+    bool active() {
         auto pl = PlayLayer::get();
         return pl && on() && !pl->m_isPracticeMode && !pl->m_isPlatformer;
     }
 
-    static std::string key(GJGameLevel* l) {
-        return fmt::format("macro-{}-{}", l->m_levelID.value(), std::string(l->m_levelName));
+    bool wants(unsigned mask, int step) {
+        int seg = std::min(step / SEG_LEN, SEGMENTS - 1);
+        return mask >> seg & 1;
     }
 
-    void clear() {
-        path.clear(); seen.clear();
-        tick = fresh = attempts = 0;
-        best = 0; fine = 1;
-        dead = held = stuck = used = false;
-        step = 4; // comeca grosso (rapido) e refina se precisar
+    void copyState(PlayerObject* r) {
+        auto f = fake;
+        f->copyAttributes(r);
+        f->setPosition(r->getPosition());
+        f->setRotation(r->getRotation());
+        f->setScale(r->getScale());
+        f->m_position = r->m_position;
+        f->m_yVelocity = r->m_yVelocity;
+        f->m_gravity = r->m_gravity;
+        f->m_gravityMod = r->m_gravityMod;
+        f->m_playerSpeed = r->m_playerSpeed;
+        f->m_speedMultiplier = r->m_speedMultiplier;
+        f->m_accelerationOrSpeed = r->m_accelerationOrSpeed;
+        f->m_vehicleSize = r->m_vehicleSize;
+        f->m_isShip = r->m_isShip;
+        f->m_isBird = r->m_isBird;
+        f->m_isBall = r->m_isBall;
+        f->m_isDart = r->m_isDart;
+        f->m_isRobot = r->m_isRobot;
+        f->m_isSpider = r->m_isSpider;
+        f->m_isSwing = r->m_isSwing;
+        f->m_isUpsideDown = r->m_isUpsideDown;
+        f->m_isOnGround = r->m_isOnGround;
+        f->m_jumpBuffered = r->m_jumpBuffered;
+        f->m_wasJumpBuffered = r->m_wasJumpBuffered;
+        f->m_stateJumpBuffered = r->m_stateJumpBuffered;
+        f->m_isRising = r->m_isRising;
+        f->m_hasStartedFalling = r->m_hasStartedFalling;
+        f->m_holdingButtons = r->m_holdingButtons;
+        f->m_isDead = false;
     }
 
-    size_t state(PlayLayer* pl) {
-        size_t h = tick;
-        auto mix = [&](long long v) { h ^= std::hash<long long>{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2); };
-        auto add = [&](PlayerObject* p) {
-            mix(std::llround(p->getPositionY() * 2 * fine));
-            mix(std::llround(p->m_yVelocity * 8 * fine));
-            mix(p->m_isUpsideDown | p->m_isShip << 1 | p->m_isBird << 2 | p->m_isBall << 3 |
-                p->m_isDart << 4 | p->m_isRobot << 5 | p->m_isSpider << 6 | p->m_isSwing << 7 |
-                p->m_isOnGround << 8 | p->m_isDashing << 9);
-            mix(std::llround(p->m_vehicleSize * 10));
-            mix(std::llround(p->m_playerSpeed * 100));
-        };
-        add(pl->m_player1);
-        if (pl->m_gameState.m_isDualMode) add(pl->m_player2);
-        mix(held);
-        return h;
-    }
+    // Devolve quantos passos o jogador sobrevive seguindo o plano
+    int simulate(PlayerObject* real, unsigned mask, int offset) {
+        copyState(real);
+        fakeDead = false;
+        bool h = held;
 
-    void backtrack(PlayLayer* pl) {
-        best = std::max(best, static_cast<float>(pl->getCurrentPercent()));
-        attempts++;
-        while (!path.empty() && path.back().tried) path.pop_back();
-        if (path.empty()) {
-            // Nada encontrado: tenta de novo com precisao maior
-            int minStep = Mod::get()->getSavedValue<bool>("max-precision", true) ? 1 : 2;
-            if (step > minStep) step /= 2;
-            else if (fine < 8) fine *= 2;
-            else { stuck = true; return; }
-            seen.clear(); fresh = 0;
-            return;
+        float x = real->getPositionX();
+        auto it = std::lower_bound(objects.begin(), objects.end(), x - 120.f,
+            [](GameObject* o, float v) { return o->getPositionX() < v; });
+        std::vector<GameObject*> near;
+        for (; it != objects.end() && (*it)->getPositionX() < x + 700.f; ++it) {
+            if (!(*it)->m_isGroupDisabled) near.push_back(*it);
         }
-        path.back().hold = !path.back().hold;
-        path.back().tried = true;
-        fresh = (static_cast<int>(path.size()) - 1) * step;
+
+        for (int i = 0; i < HORIZON; i++) {
+            bool want = wants(mask, offset + i);
+            if (want != h) {
+                if (want) fake->pushButton(PlayerButton::Jump);
+                else fake->releaseButton(PlayerButton::Jump);
+                h = want;
+            }
+            fake->update(dt);
+            fake->m_isOnGround = false;
+
+            // Chao do level (topo em y = 90)
+            float half = 15.f * fake->m_vehicleSize;
+            if (fake->getPositionY() - half <= 90.f) {
+                fake->setPosition({fake->getPositionX(), 90.f + half});
+                fake->m_yVelocity = 0;
+                fake->m_isOnGround = true;
+            }
+            if (fake->getPositionY() > 2500.f) return i;
+
+            auto mine = fake->getObjectRect();
+            for (auto obj : near) {
+                auto rect = obj->getObjectRect();
+                if (!mine.intersectsRect(rect)) continue;
+                auto type = obj->m_objectType;
+                if (type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard) {
+                    if (obj->m_objectRadius > 0) { // serras sao circulos
+                        float r = obj->m_objectRadius * obj->getScale() + half;
+                        if (ccpDistance(obj->getPosition(), fake->getPosition()) > r) continue;
+                    }
+                    return i;
+                }
+                fake->collidedWithObject(dt, obj, rect, false);
+                if (fakeDead) return i;
+                mine = fake->getObjectRect();
+            }
+        }
+        return HORIZON;
+    }
+
+    void think(PlayerObject* real) {
+        // O plano atual ainda serve? Entao nao mexe.
+        int best = simulate(real, plan, age);
+        if (best == HORIZON) return;
+
+        unsigned bestMask = plan;
+        int bestAge = age;
+        for (auto m : masks) {
+            int n = simulate(real, m, 0);
+            if (n > best) { best = n; bestMask = m; bestAge = 0; }
+            if (n == HORIZON) break;
+        }
+        plan = bestMask;
+        age = bestAge;
+    }
+
+    void press(GJBaseGameLayer* layer, bool down) {
+        injecting = true;
+        layer->handleButton(down, 1, true);
+        injecting = false;
+        held = down;
+    }
+}
+
+class $modify(PlayerObject) {
+    void update(float delta) {
+        auto pl = PlayLayer::get();
+        if (pl && pl->m_player1 == this) bot::dt = delta; // passo real da fisica
+        PlayerObject::update(delta);
     }
 };
 
-static Bot g_bot;
-
 class $modify(GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
-        // Ignora toques enquanto o bot joga
-        if (Bot::active() && !g_bot.injecting && button == 1) return;
+        if (bot::active() && !bot::injecting && button == 1) return;
         GJBaseGameLayer::handleButton(down, button, p1);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
-        if (!isHalfTick && Bot::active() && static_cast<GJBaseGameLayer*>(pl) == this && !g_bot.dead) {
-            auto& b = g_bot;
-            b.used = true;
-            int i = b.tick / b.step;
-            if (b.tick % b.step == 0) {
-                if (b.tick > b.fresh && !b.seen.insert(b.state(pl)).second) b.dead = true;
-                else if (i >= static_cast<int>(b.path.size())) b.path.push_back({b.held, false});
-            }
-            if (!b.dead && i < static_cast<int>(b.path.size())) {
-                bool want = b.path[i].hold;
-                if (want != b.held) {
-                    b.injecting = true;
-                    this->handleButton(want, 1, true);
-                    b.injecting = false;
-                    b.held = want;
-                }
-                b.tick++;
-            }
+        if (!isHalfTick && bot::fake && bot::active() &&
+            static_cast<GJBaseGameLayer*>(pl) == this && !pl->m_player1->m_isDead) {
+            bot::used = true;
+            if (bot::age % 4 == 0) bot::think(pl->m_player1);
+            bool want = bot::wants(bot::plan, bot::age);
+            if (want != bot::held) bot::press(this, want);
+            bot::age++;
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 };
 
-class $modify(BotPlayLayer, PlayLayer) {
-    struct Fields { CCLabelBMFont* label = nullptr; };
-
+class $modify(PlayLayer) {
     bool init(GJGameLevel* level, bool a, bool b) {
-        g_bot.clear();
-        // Carrega uma solucao salva deste level
-        auto saved = Mod::get()->getSavedValue<std::string>(Bot::key(level), "");
-        if (!saved.empty()) {
-            g_bot.step = saved[0] - '0';
-            for (size_t i = 1; i < saved.size(); i++) g_bot.path.push_back({saved[i] == '1', false});
-            g_bot.fresh = static_cast<int>(g_bot.path.size()) * g_bot.step;
-        }
+        bot::fake = nullptr;
+        bot::objects.clear();
+        bot::used = false;
         if (!PlayLayer::init(level, a, b)) return false;
-        auto label = CCLabelBMFont::create("", "chatFont.fnt");
-        label->setAnchorPoint({0, 1});
-        label->setPosition({5, CCDirector::get()->getWinSize().height - 5});
-        label->setScale(0.6f);
-        this->addChild(label, 1000);
-        m_fields->label = label;
+
+        bot::fake = PlayerObject::create(1, 1, this, m_objectLayer, false);
+        bot::fake->setVisible(false);
+        bot::fake->m_playEffects = false;
+        m_objectLayer->addChild(bot::fake);
+
+        if (bot::masks.empty()) {
+            for (unsigned m = 0; m < (1u << bot::SEGMENTS); m++) bot::masks.push_back(m);
+            // Menos trocas de botao primeiro
+            std::stable_sort(bot::masks.begin(), bot::masks.end(), [](unsigned x, unsigned y) {
+                return std::popcount(x ^ (x << 1)) < std::popcount(y ^ (y << 1));
+            });
+        }
         return true;
+    }
+
+    // Os objetos ja estao todos carregados aqui
+    void setupHasCompleted() {
+        PlayLayer::setupHasCompleted();
+        bot::objects.clear();
+        for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
+            if (obj->m_isNoTouch || obj->m_isPassable) continue;
+            auto t = obj->m_objectType;
+            if (t == GameObjectType::Solid || t == GameObjectType::Breakable ||
+                t == GameObjectType::Hazard || t == GameObjectType::AnimatedHazard) {
+                bot::objects.push_back(obj);
+            }
+        }
+        std::sort(bot::objects.begin(), bot::objects.end(),
+            [](GameObject* x, GameObject* y) { return x->getPositionX() < y->getPositionX(); });
     }
 
     void resetLevel() {
-        g_bot.tick = 0;
-        g_bot.dead = g_bot.held = false;
         PlayLayer::resetLevel();
-        // Solta o botao para toda tentativa comecar igual
-        if (Bot::active()) {
-            g_bot.injecting = true;
-            this->handleButton(false, 1, true);
-            g_bot.injecting = false;
-        }
+        bot::plan = 0;
+        bot::age = 0;
+        bot::held = false;
+        if (bot::active()) bot::press(this, false);
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (Bot::active() && object != m_anticheatSpike) {
-            g_bot.dead = true;
+        // Morte do jogador simulado nao afeta o jogo
+        if (player == bot::fake) {
+            bot::fakeDead = true;
             return;
         }
+        // Modo seguro: run do bot nao salva progresso
+        bool old = m_isTestMode;
+        if (bot::used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
+        m_isTestMode = old;
     }
 
     void levelComplete() {
-        if (g_bot.used) {
-            std::string out = std::to_string(g_bot.step);
-            for (auto& n : g_bot.path) out += n.hold ? '1' : '0';
-            Mod::get()->setSavedValue(Bot::key(m_level), out);
-        }
-        // Modo seguro: run do bot nao conta progresso nem estrelas
         bool old = m_isTestMode;
-        if (g_bot.used) m_isTestMode = true;
+        if (bot::used) m_isTestMode = true;
         PlayLayer::levelComplete();
         m_isTestMode = old;
     }
-};
 
-class $modify(cocos2d::CCScheduler) {
-    void update(float dt) {
-        auto pl = PlayLayer::get();
-        if (!Bot::active() || pl->m_isPaused || pl->m_hasCompletedLevel || g_bot.stuck) {
-            return CCScheduler::update(dt);
-        }
-        bool turbo = Mod::get()->getSavedValue<bool>("turbo", true);
-        auto start = std::chrono::steady_clock::now();
-        do {
-            CCScheduler::update(turbo ? 1.f / 60.f : dt);
-            pl = PlayLayer::get();
-            if (!pl || pl->m_isPaused || pl->m_hasCompletedLevel) break;
-            if (g_bot.dead) {
-                g_bot.backtrack(pl);
-                if (g_bot.stuck) break;
-                pl->resetLevel();
-            }
-        } while (turbo && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(30));
-
-        if (!pl) return;
-        if (auto label = static_cast<BotPlayLayer*>(pl)->m_fields->label) {
-            label->setString(fmt::format("Bot | tentativas {} | agora {:.2f}% | melhor {:.2f}% | passo {}{}",
-                g_bot.attempts, static_cast<float>(pl->getCurrentPercent()), g_bot.best, g_bot.step, g_bot.stuck ? " | sem caminho" : "").c_str());
-        }
-    }
-};
-
-class BotPopup : public Popup {
-    bool init() {
-        if (!Popup::init(300, 200)) return false;
-        this->setTitle("PathBot");
-        row("Bot ativado", "enabled", false, 135, 0);
-        row("Turbo (busca rapida)", "turbo", true, 100, 1);
-        row("Precisao maxima", "max-precision", true, 65, 2);
-        auto btn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Apagar solucoes"), this, menu_selector(BotPopup::onErase));
-        btn->setPosition({150, 28});
-        m_buttonMenu->addChild(btn);
-        return true;
-    }
-
-    void row(char const* text, char const* id, bool def, float y, int tag) {
-        auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BotPopup::onToggle), 0.8f);
-        t->setPosition({45, y});
-        t->setTag(tag);
-        t->toggle(Mod::get()->getSavedValue<bool>(id, def));
-        m_buttonMenu->addChild(t);
-        auto label = CCLabelBMFont::create(text, "bigFont.fnt");
-        label->setAnchorPoint({0, 0.5f});
-        label->setScale(0.45f);
-        label->setPosition({70, y});
-        m_mainLayer->addChild(label);
-    }
-
-    void onToggle(CCObject* sender) {
-        static char const* ids[] = {"enabled", "turbo", "max-precision"};
-        auto t = static_cast<CCMenuItemToggler*>(sender);
-        Mod::get()->setSavedValue<bool>(ids[t->getTag()], !t->isToggled());
-    }
-
-    void onErase(CCObject*) {
-        std::vector<std::string> keys;
-        for (auto const& v : Mod::get()->getSaveContainer()) {
-            if (auto k = v.getKey(); k && k->starts_with("macro-")) keys.push_back(std::string(*k));
-        }
-        for (auto& k : keys) Mod::get()->setSavedValue<std::string>(k, "");
-        Notification::create("Solucoes apagadas")->show();
-    }
-
-public:
-    static BotPopup* create() {
-        auto p = new BotPopup();
-        if (p->init()) { p->autorelease(); return p; }
-        delete p;
-        return nullptr;
+    void onQuit() {
+        bot::fake = nullptr;
+        bot::objects.clear();
+        PlayLayer::onQuit();
     }
 };
 
@@ -259,5 +259,9 @@ class $modify(BotMenuLayer, MenuLayer) {
         return true;
     }
 
-    void onBot(CCObject*) { BotPopup::create()->show(); }
+    void onBot(CCObject*) {
+        bool now = !bot::on();
+        Mod::get()->setSavedValue<bool>("enabled", now);
+        Notification::create(now ? "Bot ativado" : "Bot desativado")->show();
+    }
 };
