@@ -1,5 +1,10 @@
 name: Build
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches: [ main ] # ou remova branches para rodar em qualquer push
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,11 +17,12 @@ jobs:
       - uses: geode-sdk/build-geode-mod@v4
         with:
           target: ${{ matrix.target }}
-          combine: true
+
   package:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: geode-sdk/build-geode-mod/combine@v4
         id: build
       - uses: actions/upload-artifact@v4
