@@ -3,7 +3,14 @@
   "gd": { "android": "2.2081", "win": "2.2081" },
   "id": "jaxben.pathbot",
   "name": "PathBot",
-  "version": "v1.0.0",
+  "version": "v1.0.1",
   "developer": "JaxBen",
-  "description": "Bot que procura sozinho um caminho para passar o level."
+  "description": "Bot que procura sozinho um caminho para passar o level.",
+  "settings": {
+    "enabled":   { "type": "bool", "name": "Ativar bot", "default": false },
+    "horizon":   { "type": "int", "name": "Previsao", "default": 144, "min": 60, "max": 300 },
+    "precision": { "type": "int", "name": "Intervalo entre testes", "default": 4, "min": 1, "max": 12 },
+    "margin":    { "type": "int", "name": "Antecedencia do pulo", "default": 4, "min": 0, "max": 20 },
+    "max-tests": { "type": "int", "name": "Maximo de testes", "default": 40, "min": 10, "max": 150 }
+  }
 }
