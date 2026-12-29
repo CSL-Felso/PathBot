@@ -61,8 +61,8 @@ namespace bot {
         f->m_jumpBuffered = r->m_jumpBuffered;
         f->m_wasJumpBuffered = r->m_wasJumpBuffered;
         f->m_stateJumpBuffered = r->m_stateJumpBuffered;
-        f->m_isRising = r->m_isRising;
-        f->m_hasStartedFalling = r->m_hasStartedFalling;
+        f->m_maybeIsBoosted = r->m_maybeIsBoosted;
+        f->m_maybeIsFalling = r->m_maybeIsFalling;
         f->m_holdingButtons = r->m_holdingButtons;
         f->m_isDead = false;
     }
