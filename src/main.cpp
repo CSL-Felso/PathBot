@@ -17,7 +17,7 @@ struct Node { bool hold; bool tried; };
 struct Bot {
     std::vector<Node> path;
     std::unordered_set<size_t> seen;
-    int tick = 0, fresh = 0, step = 2, attempts = 0;
+    int tick = 0, fresh = 0, step = 4, attempts = 0;
     float best = 0, fine = 1;
     bool dead = false, held = false, injecting = false, used = false, stuck = false;
 
@@ -37,7 +37,7 @@ struct Bot {
         tick = fresh = attempts = 0;
         best = 0; fine = 1;
         dead = held = stuck = used = false;
-        step = Mod::get()->getSavedValue<bool>("max-precision", true) ? 1 : 2;
+        step = 4; // comeca grosso (rapido) e refina se precisar
     }
 
     size_t state(PlayLayer* pl) {
@@ -48,7 +48,7 @@ struct Bot {
             mix(std::llround(p->m_yVelocity * 8 * fine));
             mix(p->m_isUpsideDown | p->m_isShip << 1 | p->m_isBird << 2 | p->m_isBall << 3 |
                 p->m_isDart << 4 | p->m_isRobot << 5 | p->m_isSpider << 6 | p->m_isSwing << 7 |
-                p->m_isOnGround << 8);
+                p->m_isOnGround << 8 | p->m_isDashing << 9);
             mix(std::llround(p->m_vehicleSize * 10));
             mix(std::llround(p->m_playerSpeed * 100));
         };
@@ -64,8 +64,11 @@ struct Bot {
         while (!path.empty() && path.back().tried) path.pop_back();
         if (path.empty()) {
             // Nada encontrado: tenta de novo com precisao maior
-            if (fine >= 8) { stuck = true; return; }
-            fine *= 2; step = 1; seen.clear(); fresh = 0;
+            int minStep = Mod::get()->getSavedValue<bool>("max-precision", true) ? 1 : 2;
+            if (step > minStep) step /= 2;
+            else if (fine < 8) fine *= 2;
+            else { stuck = true; return; }
+            seen.clear(); fresh = 0;
             return;
         }
         path.back().hold = !path.back().hold;
@@ -134,6 +137,12 @@ class $modify(BotPlayLayer, PlayLayer) {
         g_bot.tick = 0;
         g_bot.dead = g_bot.held = false;
         PlayLayer::resetLevel();
+        // Solta o botao para toda tentativa comecar igual
+        if (Bot::active()) {
+            g_bot.injecting = true;
+            this->handleButton(false, 1, true);
+            g_bot.injecting = false;
+        }
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
@@ -179,8 +188,8 @@ class $modify(cocos2d::CCScheduler) {
 
         if (!pl) return;
         if (auto label = static_cast<BotPlayLayer*>(pl)->m_fields->label) {
-            label->setString(fmt::format("Bot | tentativas {} | melhor {:.2f}%{}",
-                g_bot.attempts, g_bot.best, g_bot.stuck ? " | sem caminho" : "").c_str());
+            label->setString(fmt::format("Bot | tentativas {} | agora {:.2f}% | melhor {:.2f}% | passo {}{}",
+                g_bot.attempts, static_cast<float>(pl->getCurrentPercent()), g_bot.best, g_bot.step, g_bot.stuck ? " | sem caminho" : "").c_str());
         }
     }
 };
