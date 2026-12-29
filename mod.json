@@ -1,0 +1,9 @@
+{
+  "geode": "6.2.0",
+  "gd": { "android": "2.2091", "win": "2.2091" },
+  "id": "jaxben.pathbot",
+  "name": "PathBot",
+  "version": "v1.0.0",
+  "developer": "JaxBen",
+  "description": "Bot que procura sozinho um caminho para passar o level."
+}
