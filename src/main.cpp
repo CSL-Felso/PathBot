@@ -13,7 +13,8 @@ using namespace geode::prelude;
 // e so muda o plano se o atual for morrer. Nao grava nada e nao precisa morrer.
 // Limites: nao preve orbs, pads, portais, slopes, dual nem objetos moveis.
 namespace bot {
-    constexpr int SEGMENTS = 8, SEG_LEN = 18, HORIZON = SEGMENTS * SEG_LEN;
+    constexpr int SEGMENTS = 8;
+    int segLen = 18; // passos por decisao (menor na wave)
 
     PlayerObject* fake = nullptr;
     std::vector<GameObject*> objects; // solidos e perigos, ordenados por X
@@ -31,7 +32,7 @@ namespace bot {
     }
 
     bool wants(unsigned mask, int step) {
-        int seg = std::min(step / SEG_LEN, SEGMENTS - 1);
+        int seg = std::min(step / segLen, SEGMENTS - 1);
         return mask >> seg & 1;
     }
 
@@ -81,7 +82,7 @@ namespace bot {
             if (!(*it)->m_isGroupDisabled) near.push_back(*it);
         }
 
-        for (int i = 0; i < HORIZON; i++) {
+        for (int i = 0; i < SEGMENTS * segLen; i++) {
             bool want = wants(mask, offset + i);
             if (want != h) {
                 if (want) fake->pushButton(PlayerButton::Jump);
@@ -114,23 +115,31 @@ namespace bot {
                 }
                 fake->collidedWithObject(dt, obj, rect, false);
                 if (fakeDead) return i;
+                // Batida de lado/cabeca: o bloco entrou no miolo do jogador.
+                // Na wave, qualquer toque em bloco mata.
+                auto pos = fake->getPosition();
+                float s = fake->m_vehicleSize;
+                CCRect inner(pos.x - 4.5f * s, pos.y - 4.5f * s, 9.f * s, 9.f * s);
+                if (fake->m_isDart || inner.intersectsRect(rect)) return i;
                 mine = fake->getObjectRect();
             }
         }
-        return HORIZON;
+        return SEGMENTS * segLen;
     }
 
     void think(PlayerObject* real) {
+        segLen = real->m_isDart ? 6 : 18;
+        int horizon = SEGMENTS * segLen;
         // O plano atual ainda serve? Entao nao mexe.
         int best = simulate(real, plan, age);
-        if (best == HORIZON) return;
+        if (best == horizon) return;
 
         unsigned bestMask = plan;
         int bestAge = age;
         for (auto m : masks) {
             int n = simulate(real, m, 0);
             if (n > best) { best = n; bestMask = m; bestAge = 0; }
-            if (n == HORIZON) break;
+            if (n == horizon) break;
         }
         plan = bestMask;
         age = bestAge;
@@ -163,7 +172,7 @@ class $modify(GJBaseGameLayer) {
         if (!isHalfTick && bot::fake && bot::active() &&
             static_cast<GJBaseGameLayer*>(pl) == this && !pl->m_player1->m_isDead) {
             bot::used = true;
-            if (bot::age % 4 == 0) bot::think(pl->m_player1);
+            if (bot::age % (pl->m_player1->m_isDart ? 2 : 4) == 0) bot::think(pl->m_player1);
             bool want = bot::wants(bot::plan, bot::age);
             if (want != bot::held) bot::press(this, want);
             bot::age++;
