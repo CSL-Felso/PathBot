@@ -111,7 +111,7 @@ class $modify(GJBaseGameLayer) {
 class $modify(BotPlayLayer, PlayLayer) {
     struct Fields { CCLabelBMFont* label = nullptr; };
 
-    bool init(GJGameLevel* level, bool a, bool b) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
         g_bot.clear();
         // Carrega uma solucao salva deste level
         auto saved = Mod::get()->getSavedValue<std::string>(Bot::key(level), "");
@@ -120,7 +120,7 @@ class $modify(BotPlayLayer, PlayLayer) {
             for (size_t i = 1; i < saved.size(); i++) g_bot.path.push_back({saved[i] == '1', false});
             g_bot.fresh = static_cast<int>(g_bot.path.size()) * g_bot.step;
         }
-        if (!PlayLayer::init(level, a, b)) return false;
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
         auto label = CCLabelBMFont::create("", "chatFont.fnt");
         label->setAnchorPoint({0, 1});
         label->setPosition({5, CCDirector::get()->getWinSize().height - 5});
@@ -161,7 +161,7 @@ class $modify(BotPlayLayer, PlayLayer) {
 class $modify(cocos2d::CCScheduler) {
     void update(float dt) {
         auto pl = PlayLayer::get();
-        if (!Bot::active() || pl->m_isPaused || pl->m_hasCompletedLevel || g_bot.stuck) {
+        if (!pl || !Bot::active() || pl->m_isPaused || pl->m_hasCompletedLevel || g_bot.stuck) {
             return CCScheduler::update(dt);
         }
         bool turbo = Mod::get()->getSavedValue<bool>("turbo", true);
