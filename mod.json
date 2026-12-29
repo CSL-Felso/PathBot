@@ -1,6 +1,6 @@
 {
   "geode": "6.2.0",
-  "gd": { "android": "2.2091", "win": "2.2091" },
+  "gd": { "android": "2.2081", "win": "2.2081" },
   "id": "jaxben.pathbot",
   "name": "PathBot",
   "version": "v1.0.0",
