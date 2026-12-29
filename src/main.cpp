@@ -2,140 +2,265 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/CCScheduler.hpp>
 #include <Geode/ui/BasedButtonSprite.hpp>
-#include <Geode/ui/Popup.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
-#include <fstream>
 #include <unordered_set>
 
 using namespace geode::prelude;
+using T = GameObjectType;
 
-// Bot por busca: testa caminhos NO PROPRIO JOGO (fisica real: orbs, pads,
-// portais, slopes, dual, objetos moveis), volta quando morre e tenta outro.
-// Quando chega ao fim, desenha a rota inteira e joga em velocidade normal.
+// Planejador: busca em profundidade com retrocesso, num jogador invisivel.
+// Calcula o caminho antes de jogar e recalcula se o jogador real desviar.
+// Limites: objetos moveis/triggers, dual, dash, spider orb/pad e andar em slopes.
 namespace bot {
-    using Clock = std::chrono::steady_clock;
+    constexpr float DT = 0.25f; // 240 passos por segundo
 
-    struct Node {
-        int tick;     // passo da fisica em que a decisao vale
-        int len;      // passos ate a proxima decisao
-        bool value;   // segurando ou nao
-        bool flipped; // as duas opcoes ja foram tentadas?
+    struct State {
+        CCPoint pos;
+        double vy = 0;
+        float speed = .9f, size = 1.f, rot = 0;
+        int mode = 0; // cubo, nave, bola, ufo, wave, robo, spider, swing
+        bool flip = false, ground = true, held = false, buffer = false;
+        std::array<GameObject*, 4> used{}; // orbs/pads/portais ja ativados
     };
+    struct Node { State s; int tick; int tried; };
+    struct Step { bool input; CCPoint pos; };
 
-    std::vector<Node> nodes;             // caminho atual (pilha da busca)
-    std::unordered_set<uint64_t> visited; // estados que nao precisam ser repetidos
-    std::vector<GameObject*> orbs;
-    std::vector<CCPoint> trail, route;   // tentativa atual e melhor rota
-
-    int tick = 0, cursor = 0, best = 0, tries = 0, stale = 0, jump = 0, res = 0;
-    float bestPct = 0.f;
-    bool held = false, injecting = false, dead = false, won = false;
-    bool solved = false, exhausted = false, routeDirty = false;
-    std::filesystem::path file;
-    CCDrawNode* line = nullptr;
-    CCLabelBMFont* label = nullptr;
-    Clock::time_point lastSave, lastDraw;
+    PlayerObject* fake = nullptr;
+    std::vector<GameObject*> objects;
+    std::vector<Node> stack;
+    std::vector<Step> path, line; // melhor caminho e ramo atual
+    int dirty = 0;
+    std::unordered_set<uint64_t> seen;
+    int tick = 0, base = 0, goalTick = 0, bestTick = 0, cooldown = 0;
+    float goalX = 0;
+    bool planning = false, ready = false, held = false, injecting = false, used = false;
 
     bool on() { return Mod::get()->getSavedValue<bool>("enabled", false); }
-
-    bool showLine() { return Mod::get()->getSavedValue<bool>("show-line", true); }
-    int speed() { return Mod::get()->getSavedValue<int>("speed", 1); }         // 0 a 2
-    int precision() { return Mod::get()->getSavedValue<int>("precision", 0); } // 0 a 2
-
-    bool active(PlayLayer* pl) {
-        return pl && on() && !pl->m_isPracticeMode && !pl->m_isPlatformer;
+    bool active() {
+        auto pl = PlayLayer::get();
+        return fake && pl && on() && !pl->m_isPracticeMode && !pl->m_isPlatformer;
     }
 
-    // ---------- salvar e continuar depois ----------
-    void save() {
-        if (file.empty() || nodes.empty()) return;
-        std::ofstream out(file);
-        out << solved << ' ' << res << ' ' << nodes.size() << '\n';
-        for (auto& n : nodes) {
-            out << n.tick << ' ' << n.len << ' ' << n.value << ' ' << n.flipped << '\n';
-        }
-        out << route.size() << '\n';
-        for (auto& p : route) out << p.x << ' ' << p.y << '\n';
+    State read(PlayerObject* p) {
+        State s;
+        s.pos = p->getPosition();
+        s.vy = p->m_yVelocity;
+        s.speed = p->m_playerSpeed;
+        s.size = p->m_vehicleSize;
+        s.rot = p->getRotation();
+        bool m[] = {p->m_isShip, p->m_isBall, p->m_isBird, p->m_isDart,
+                    p->m_isRobot, p->m_isSpider, p->m_isSwing};
+        for (int i = 0; i < 7; i++) if (m[i]) s.mode = i + 1;
+        s.flip = p->m_isUpsideDown;
+        s.ground = p->m_isOnGround;
+        s.held = s.buffer = held;
+        return s;
     }
 
-    void load(GJGameLevel* level) {
-        nodes.clear(); visited.clear(); orbs.clear(); trail.clear(); route.clear();
-        tick = cursor = best = tries = stale = jump = res = 0;
-        bestPct = 0.f;
-        held = dead = won = solved = exhausted = routeDirty = false;
-        line = nullptr;
-        label = nullptr;
-
-        int id = level->m_levelID.value();
-        std::string name = id ? std::to_string(id) : "editor_" + std::string(level->m_levelName);
-        file = Mod::get()->getSaveDir() / ("rota_" + name + ".txt");
-
-        std::ifstream in(file);
-        size_t count = 0;
-        if (!(in >> solved >> res >> count)) {
-            solved = false;
-            res = precision();
-            return;
-        }
-        for (size_t i = 0; i < count; i++) {
-            Node n;
-            if (!(in >> n.tick >> n.len >> n.value >> n.flipped)) break;
-            nodes.push_back(n);
-        }
-        if (in >> count) {
-            for (size_t i = 0; i < count; i++) {
-                float x, y;
-                if (!(in >> x >> y)) break;
-                route.push_back(ccp(x, y));
-            }
-        }
-        routeDirty = !route.empty();
-        res = std::max(res, precision());
+    void load(State const& s) {
+        auto f = fake;
+        f->setPosition(s.pos);
+        f->m_position = s.pos;
+        f->m_yVelocity = s.vy;
+        f->updateTimeMod(s.speed, false);
+        f->m_vehicleSize = s.size;
+        f->setScale(s.size);
+        f->setRotation(s.rot);
+        f->m_isShip = s.mode == 1;
+        f->m_isBall = s.mode == 2;
+        f->m_isBird = s.mode == 3;
+        f->m_isDart = s.mode == 4;
+        f->m_isRobot = s.mode == 5;
+        f->m_isSpider = s.mode == 6;
+        f->m_isSwing = s.mode == 7;
+        f->m_isUpsideDown = s.flip;
+        f->m_isOnGround = s.ground;
+        f->m_isDead = false;
     }
 
-    // ---------- calculos ----------
-    bool orbNear(PlayerObject* p) {
-        auto pos = p->getPosition();
-        auto it = std::lower_bound(orbs.begin(), orbs.end(), pos.x - 60.f,
-            [](GameObject* o, float v) { return o->getPositionX() < v; });
-        for (; it != orbs.end() && (*it)->getPositionX() < pos.x + 60.f; ++it) {
-            if (std::abs((*it)->getPositionY() - pos.y) < 75.f) return true;
-        }
-        return false;
+    // Slope: triangulo cujo canto solido depende de flip e rotacao
+    bool hitsSlope(GameObject* o, CCRect const& a, CCRect const& b) {
+        float x = o->isFlipX() ? -1.f : 1.f, y = o->isFlipY() ? 1.f : -1.f;
+        float rad = o->getRotation() * 3.14159265f / 180.f;
+        float sx = x * std::cos(rad) + y * std::sin(rad);
+        float sy = y * std::cos(rad) - x * std::sin(rad);
+        float px = sx > 0 ? std::min(a.getMaxX(), b.getMaxX()) : std::max(a.getMinX(), b.getMinX());
+        float py = sy > 0 ? std::min(a.getMaxY(), b.getMaxY()) : std::max(a.getMinY(), b.getMinY());
+        float u = (px - b.getMidX()) / (b.size.width / 2);
+        float v = (py - b.getMidY()) / (b.size.height / 2);
+        return (sx > 0 ? u : -u) + (sy > 0 ? v : -v) > 0.02f;
     }
 
-    // De quanto em quanto tempo decidir (240 passos = 1 segundo)
-    int stepLength(PlayerObject* p) {
-        int len = 4;
-        if (p->m_isShip || p->m_isBird || p->m_isSwing) len = 6;
-        if (p->m_isDart) len = 2;       // wave precisa de muita precisao
-        if (orbNear(p)) len = 2;        // momento exato do clique na orb
-        return std::max(1, len >> res); // refina se nao achar caminho
-    }
-
-    uint64_t stateKey(PlayLayer* pl) {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&](long long v) { h = (h ^ static_cast<uint64_t>(v)) * 1099511628211ull; };
-        double q = res + 1;
-        auto add = [&](PlayerObject* p) {
-            mix(std::llround(p->getPositionX() * q));
-            mix(std::llround(p->getPositionY() * 4.0 * q));
-            mix(std::llround(p->m_yVelocity * 20.0 * q));
-            mix(std::llround(p->m_vehicleSize * 10.0));
-            mix(std::llround(p->m_playerSpeed * 100.0));
-            mix(p->m_isShip | p->m_isBird << 1 | p->m_isBall << 2 | p->m_isDart << 3 |
-                p->m_isRobot << 4 | p->m_isSpider << 5 | p->m_isSwing << 6 |
-                p->m_isUpsideDown << 7 | p->m_isOnGround << 8 | p->m_isDashing << 9);
+    // Orbs, pads e portais. Forcas aproximadas: ajuste se o bot errar
+    void trigger(State& s, GameObject* o) {
+        if (std::find(s.used.begin(), s.used.end(), o) != s.used.end()) return;
+        auto t = o->m_objectType;
+        bool orb = t == T::YellowJumpRing || t == T::PinkJumpRing || t == T::RedJumpRing ||
+                   t == T::GravityRing || t == T::GreenRing || t == T::DropRing;
+        if (orb && !s.buffer) return; // orb precisa de clique
+        float dir = s.flip ? -1.f : 1.f, k = s.size < 1.f ? .8f : 1.f;
+        auto jump = [&](float v) { s.vy = dir * v * k; s.ground = false; };
+        auto gravity = [&](bool up) {
+            if (s.flip != up) { s.flip = up; s.vy /= 2; s.ground = false; }
         };
-        mix(tick);
-        mix(held);
-        add(pl->m_player1);
-        if (pl->m_gameState.m_isDualMode) add(pl->m_player2);
-        return h;
+        int id = o->m_objectID;
+        if (id == 200) s.speed = .7f;
+        else if (id == 201) s.speed = .9f;
+        else if (id == 202) s.speed = 1.1f;
+        else if (id == 203) s.speed = 1.3f;
+        else if (id == 1334) s.speed = 1.6f;
+        else switch (t) {
+            case T::YellowJumpRing: jump(11.18f); break;
+            case T::PinkJumpRing: jump(8.05f); break;
+            case T::RedJumpRing: jump(15.4f); break;
+            case T::DropRing: jump(-15.f); break;
+            case T::GravityRing: s.flip = !s.flip; s.vy = dir * -4.47f * k; break;
+            case T::GreenRing: s.flip = !s.flip; s.vy = -dir * 11.18f * k; break;
+            case T::YellowJumpPad: jump(16.f); break;
+            case T::PinkJumpPad: jump(10.4f); break;
+            case T::RedJumpPad: jump(20.f); break;
+            case T::GravityPad: jump(-6.4f); s.flip = !s.flip; break;
+            case T::NormalGravityPortal: gravity(false); break;
+            case T::InverseGravityPortal: gravity(true); break;
+            case T::GravityTogglePortal: gravity(!s.flip); break;
+            case T::CubePortal: s.mode = 0; break;
+            case T::ShipPortal: s.mode = 1; s.vy /= 2; break;
+            case T::BallPortal: s.mode = 2; break;
+            case T::UfoPortal: s.mode = 3; s.vy /= 2; break;
+            case T::WavePortal: s.mode = 4; break;
+            case T::RobotPortal: s.mode = 5; break;
+            case T::SpiderPortal: s.mode = 6; break;
+            case T::SwingPortal: s.mode = 7; break;
+            case T::MiniSizePortal: s.size = .6f; break;
+            case T::RegularSizePortal: s.size = 1.f; break;
+            default: return;
+        }
+        if (orb) s.buffer = false;
+        std::rotate(s.used.begin(), s.used.begin() + 1, s.used.end());
+        s.used.back() = o;
+    }
+
+    // Um passo de fisica. false = morreu
+    bool step(State& s, bool input, std::vector<GameObject*> const& nearby) {
+        load(s);
+        if (input != s.held) {
+            if (input) fake->pushButton(PlayerButton::Jump);
+            else fake->releaseButton(PlayerButton::Jump);
+            s.held = s.buffer = input;
+        }
+        fake->m_holdingButtons[1] = input;
+        fake->update(DT);
+        fake->m_isOnGround = false;
+        float half = 15.f * s.size;
+        if (fake->getPositionY() - half <= 90.f) {
+            fake->setPosition({fake->getPositionX(), 90.f + half});
+            fake->m_yVelocity = 0;
+            fake->m_isOnGround = true;
+        }
+        if (fake->getPositionY() > 2500.f) return false;
+
+        std::vector<GameObject*> triggers;
+        auto mine = fake->getObjectRect();
+        for (auto o : nearby) {
+            auto rect = o->getObjectRect();
+            auto t = o->m_objectType;
+            bool hazard = t == T::Hazard || t == T::AnimatedHazard;
+            if (hazard && o->m_objectRadius > 0) {
+                auto c = o->getPosition();
+                CCPoint p(std::clamp(c.x, mine.getMinX(), mine.getMaxX()),
+                          std::clamp(c.y, mine.getMinY(), mine.getMaxY()));
+                float r = o->m_objectRadius * std::max(std::abs(o->getScaleX()), std::abs(o->getScaleY()));
+                if (ccpDistance(c, p) <= r + .5f) return false;
+                continue;
+            }
+            if (!mine.intersectsRect(rect)) continue;
+            if (hazard) return false;
+            if (t == T::Slope) {
+                if (hitsSlope(o, mine, rect)) return false;
+            } else if (t == T::Solid || t == T::Breakable) {
+                fake->collidedWithObject(DT, o, rect, false);
+                if (fake->m_isDead) return false;
+                auto p = fake->getPosition();
+                CCRect inner(p.x - 4.5f * s.size, p.y - 4.5f * s.size, 9.f * s.size, 9.f * s.size);
+                if (s.mode == 4 || inner.intersectsRect(rect)) return false;
+                mine = fake->getObjectRect();
+            } else triggers.push_back(o);
+        }
+        s.pos = fake->getPosition();
+        s.vy = fake->m_yVelocity;
+        s.rot = fake->getRotation();
+        s.ground = fake->m_isOnGround;
+        s.flip = fake->m_isUpsideDown;
+        for (auto o : triggers) trigger(s, o);
+        return true;
+    }
+
+    std::vector<GameObject*> around(float x) {
+        auto it = std::lower_bound(objects.begin(), objects.end(), x - 150.f,
+            [](GameObject* o, float v) { return o->getPositionX() < v; });
+        std::vector<GameObject*> out;
+        for (; it != objects.end() && (*it)->getPositionX() < x + 150.f; ++it)
+            if (!(*it)->m_isGroupDisabled) out.push_back(*it);
+        return out;
+    }
+
+    void begin(State const& s, int from, int until) {
+        base = bestTick = from;
+        goalTick = until;
+        path.resize(from);
+        line = path;
+        dirty = from;
+        stack = {{s, from, 0}};
+        seen.clear();
+        planning = true;
+    }
+
+    // Busca por ate `ms` milissegundos. Guarda sempre o melhor caminho achado
+    void search(int ms) {
+        using clock = std::chrono::steady_clock;
+        auto end = clock::now() + std::chrono::milliseconds(ms);
+        std::vector<Step> trial;
+        while (planning && clock::now() < end) {
+            if (stack.empty() || seen.size() > 3000000) { planning = false; break; }
+            auto& node = stack.back();
+            if (node.tried == 2) { stack.pop_back(); continue; }
+            bool input = node.tried++ == 0 ? node.s.held : !node.s.held;
+            State s = node.s;
+            int t = node.tick, len = s.mode == 4 ? 2 : 4;
+            auto nearby = around(s.pos.x);
+            trial.clear();
+            bool alive = true;
+            for (int i = 0; i < len && alive; i++) {
+                alive = step(s, input, nearby);
+                if (alive) trial.push_back({input, s.pos});
+            }
+            if (!alive) continue;
+            // Estados quase iguais no mesmo instante so sao testados uma vez
+            uint64_t key = t;
+            for (int64_t v : {(int64_t)std::lround(s.pos.y * 2), (int64_t)std::llround(s.vy * 4),
+                    (int64_t)(s.mode | s.flip << 3 | s.held << 4 | s.buffer << 5 | s.ground << 6),
+                    (int64_t)std::lround(s.speed * 10 + s.size * 1000)})
+                key = key * 1000003u ^ (uint64_t)v;
+            if (!seen.insert(key).second) continue;
+
+            int next = t + len;
+            bool done = s.pos.x >= goalX || next >= goalTick;
+            line.resize(t);
+            dirty = std::min(dirty, t);
+            line.insert(line.end(), trial.begin(), trial.end());
+            if (next > bestTick || done) {
+                bestTick = next;
+                path.resize(dirty);
+                path.insert(path.end(), line.begin() + dirty, line.end());
+                dirty = next;
+            }
+            if (done) { planning = false; break; }
+            stack.push_back({s, next, 0});
+        }
     }
 
     void press(GJBaseGameLayer* layer, bool down) {
@@ -145,154 +270,63 @@ namespace bot {
         held = down;
     }
 
-    // Um passo da fisica: repete o caminho salvo ou cria uma decisao nova
-    void step(PlayLayer* pl) {
-        if (dead || won || exhausted) return;
-        bool want = held;
-        if (cursor < static_cast<int>(nodes.size())) {
-            if (nodes[cursor].tick <= tick) want = nodes[cursor++].value;
-        } else if (!solved && (nodes.empty() || tick >= nodes.back().tick + nodes.back().len)) {
-            if (visited.size() > 3000000) visited.clear();
-            if (!visited.insert(stateKey(pl)).second) {
-                dead = true; // estado ja testado, nem precisa continuar
-                return;
-            }
-            nodes.push_back({tick, stepLength(pl->m_player1), held, false});
-            cursor++;
-        }
-        if (want != held) press(pl, want);
-        if (tick % 4 == 0) trail.push_back(pl->m_player1->getPosition());
-        tick++;
-    }
-
-    bool backtrack(int extra) {
-        // decisoes depois da morte nao tiveram efeito
-        while (!nodes.empty() && nodes.back().tick >= tick) nodes.pop_back();
-        while (extra-- > 0 && nodes.size() > 1) nodes.pop_back();
-        while (!nodes.empty() && nodes.back().flipped) nodes.pop_back();
-        if (nodes.empty()) return false;
-        nodes.back().value = !nodes.back().value;
-        nodes.back().flipped = true;
-        return true;
-    }
-
-    // Chamado fora da fisica, depois de morrer ou vencer
-    void finishAttempt(PlayLayer* pl) {
-        if (dead) {
-            tries++;
-            solved = false;
-            bestPct = std::max(bestPct, static_cast<float>(pl->getCurrentPercent()));
-            if (tick > best) {
-                best = tick;
-                route = trail;
-                routeDirty = true;
-                stale = jump = 0;
-            } else {
-                stale++;
-            }
-            // Travou? O erro esta mais atras: volta cada vez mais longe
-            int extra = 0;
-            if (stale >= 150) {
-                jump = jump ? std::min(jump * 2, 1000) : 8;
-                extra = jump;
-                stale = 0;
-            }
-            if (!backtrack(extra)) {
-                nodes.clear();
-                visited.clear();
-                best = stale = jump = 0;
-                if (res < 2) res++;
-                else {
-                    exhausted = true;
-                    Notification::create("Bot: nao achei caminho")->show();
-                }
-            }
-        } else if (won) {
-            solved = true;
-            route = trail;
-            routeDirty = true;
-            save();
-            Notification::create("Rota completa!")->show();
-        }
-        pl->resetLevel();
-    }
-
-    // Linha da rota, texto de progresso e salvamento automatico
-    void refresh(PlayLayer* pl) {
-        if (!pl->m_objectLayer) return;
-        if (!label) {
-            auto win = CCDirector::sharedDirector()->getWinSize();
-            label = CCLabelBMFont::create("", "bigFont.fnt");
-            label->setScale(0.35f);
-            label->setPosition({win.width / 2, win.height - 30});
-            pl->addChild(label, 1000);
-        }
-        if (!line) {
-            line = CCDrawNode::create();
-            pl->m_objectLayer->addChild(line, 1000);
-            routeDirty = !route.empty();
-        }
-        line->setVisible(showLine());
-        auto now = Clock::now();
-        if (routeDirty && (solved || now - lastDraw > std::chrono::seconds(2))) {
-            line->clear();
-            for (size_t i = 1; i < route.size(); i++) {
-                if (ccpDistance(route[i - 1], route[i]) > 90.f) continue; // teleporte
-                line->drawSegment(route[i - 1], route[i], 1.f, ccc4f(0.f, 1.f, 0.3f, 0.8f));
-            }
-            routeDirty = false;
-            lastDraw = now;
-        }
-        std::string text = solved ? "Jogando a rota"
-            : exhausted ? "Sem caminho"
-            : fmt::format("Calculando: {:.1f}% - tentativa {}", bestPct, tries);
-        label->setString(text.c_str());
-        if (!solved && now - lastSave > std::chrono::seconds(10)) {
-            save();
-            lastSave = now;
-        }
+    void draw(PlayLayer* pl) {
+        auto old = pl->m_objectLayer->getChildByID("bot-path"_spr);
+        if (old) old->removeFromParent();
+        auto line = CCDrawNode::create();
+        line->setID("bot-path"_spr);
+        for (size_t i = 4; i < path.size(); i += 4)
+            line->drawSegment(path[i - 4].pos, path[i].pos, .8f, {0.f, 1.f, .4f, .8f});
+        pl->m_objectLayer->addChild(line, 10000);
     }
 }
 
-// Enquanto calcula, roda varios quadros do jogo para cada quadro desenhado
-class $modify(CCScheduler) {
-    void update(float dt) {
-        auto pl = PlayLayer::get();
-        if (!bot::active(pl)) return CCScheduler::update(dt);
-
-        if (bot::solved || bot::exhausted) {
-            CCScheduler::update(dt);
-        } else {
-            // Fluido, Normal ou Turbo: tempo de calculo por quadro
-            int ms = bot::speed() == 0 ? 16 : bot::speed() == 1 ? 40 : 100;
-            auto start = bot::Clock::now();
-            do {
-                int before = bot::tick;
-                CCScheduler::update(1.f / 60.f);
-                if (PlayLayer::get() != pl) break;
-                if (bot::dead || bot::won) bot::finishAttempt(pl);
-                else if (bot::tick == before) break; // pausado ou carregando
-            } while (!bot::solved && !bot::exhausted &&
-                     bot::Clock::now() - start < std::chrono::milliseconds(ms));
-        }
-
-        pl = PlayLayer::get();
-        if (!bot::active(pl)) return;
-        if (bot::dead || bot::won) bot::finishAttempt(pl);
-        bot::refresh(pl);
-    }
-};
-
 class $modify(GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
-        if (bot::active(PlayLayer::get()) && !bot::injecting && button == 1) return;
+        if (bot::active() && !bot::injecting && button == 1) return;
         GJBaseGameLayer::handleButton(down, button, p1);
+    }
+
+    // Enquanto planeja, o level fica parado
+    void update(float dt) {
+        auto pl = PlayLayer::get();
+        if (!bot::active() || static_cast<GJBaseGameLayer*>(pl) != this)
+            return GJBaseGameLayer::update(dt);
+        if (!bot::ready) {
+            if (!bot::planning) bot::begin(bot::read(pl->m_player1), 0, 1000000);
+            bot::search(12);
+            if (!bot::planning) {
+                bot::ready = true;
+                bot::draw(pl);
+                int pct = bot::path.empty() ? 0 : bot::path.back().pos.x * 100 / bot::goalX;
+                Notification::create(fmt::format("Caminho calculado: {}%", std::min(pct, 100)))->show();
+                pl->resetLevel(); // reinicia level e musica juntos
+            }
+            return;
+        }
+        GJBaseGameLayer::update(dt);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         auto pl = PlayLayer::get();
-        if (!isHalfTick && bot::active(pl) && static_cast<GJBaseGameLayer*>(pl) == this) {
-            bot::step(pl);
+        if (!isHalfTick && bot::ready && bot::active() &&
+            static_cast<GJBaseGameLayer*>(pl) == this && !pl->m_player1->m_isDead) {
+            bot::used = true;
+            auto p = pl->m_player1;
+            int i = bot::tick;
+            // Desviou do plano ou o caminho acabou: recalcula 1,5 s a frente
+            bool off = i >= (int)bot::path.size() ||
+                (i > 0 && ccpDistance(p->getPosition(), bot::path[i - 1].pos) > 4.f);
+            if (off && bot::cooldown-- <= 0) {
+                bot::path.resize(i, {bot::held, p->getPosition()});
+                bot::begin(bot::read(p), i, i + 360);
+                bot::search(8);
+                bot::planning = false;
+                bot::cooldown = 12;
+            }
+            if (i < (int)bot::path.size() && bot::path[i].input != bot::held)
+                bot::press(this, bot::path[i].input);
+            bot::tick++;
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
@@ -300,164 +334,64 @@ class $modify(GJBaseGameLayer) {
 
 class $modify(PlayLayer) {
     bool init(GJGameLevel* level, bool a, bool b) {
-        bot::load(level);
-        return PlayLayer::init(level, a, b);
+        bot::fake = nullptr;
+        bot::objects.clear();
+        bot::path.clear();
+        bot::ready = bot::planning = bot::used = false;
+        if (!PlayLayer::init(level, a, b)) return false;
+        bot::fake = PlayerObject::create(1, 1, this, m_objectLayer, false);
+        bot::fake->setVisible(false);
+        bot::fake->m_playEffects = false;
+        m_objectLayer->addChild(bot::fake);
+        return true;
     }
 
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
-        bot::orbs.clear();
-        for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
-            switch (obj->m_objectID) {
-                case 36: case 84: case 141: case 1022: case 1330: case 1333:
-                case 1594: case 1704: case 1751: case 3004: case 3027:
-                    bot::orbs.push_back(obj);
-                    break;
-                default: break;
-            }
+        bot::objects.clear();
+        bot::goalX = 600.f;
+        for (auto o : CCArrayExt<GameObject*>(m_objects)) {
+            bot::goalX = std::max(bot::goalX, o->getPositionX() + 100.f);
+            auto t = o->m_objectType;
+            if (o->m_isNoTouch || t == T::Decoration) continue;
+            if (o->m_isPassable && (t == T::Solid || t == T::Slope)) continue;
+            bot::objects.push_back(o);
         }
-        std::sort(bot::orbs.begin(), bot::orbs.end(),
+        std::sort(bot::objects.begin(), bot::objects.end(),
             [](GameObject* x, GameObject* y) { return x->getPositionX() < y->getPositionX(); });
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
-        bot::tick = bot::cursor = 0;
-        bot::dead = bot::won = false;
-        bot::trail.clear();
+        bot::tick = bot::cooldown = 0;
+        if (bot::active()) bot::press(this, false);
         bot::held = false;
-        if (bot::active(this)) bot::press(this, false);
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (object != m_anticheatSpike && bot::active(this)) {
-            if (!bot::won) bot::dead = true; // sem animacao, reinicia na hora
+        if (bot::fake && player == bot::fake) {
+            bot::fake->m_isDead = true;
             return;
         }
+        bool old = m_isTestMode; // modo seguro: nao salva progresso
+        if (bot::used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
+        m_isTestMode = old;
     }
 
     void levelComplete() {
-        if (!bot::active(this)) return PlayLayer::levelComplete();
-        if (!bot::solved) {
-            if (!bot::dead) bot::won = true;
-            return;
-        }
-        // Modo seguro: o bot nao salva progresso
         bool old = m_isTestMode;
-        m_isTestMode = true;
+        if (bot::used) m_isTestMode = true;
         PlayLayer::levelComplete();
         m_isTestMode = old;
     }
 
     void onQuit() {
-        if (bot::on()) bot::save();
-        bot::orbs.clear();
-        bot::line = nullptr;
-        bot::label = nullptr;
+        bot::fake = nullptr;
+        bot::objects.clear();
+        bot::stack.clear();
+        bot::planning = false;
         PlayLayer::onQuit();
-    }
-};
-
-// Menu de configuracoes (aberto pelo botao BOT)
-class BotPopup : public geode::Popup {
-    CCLabelBMFont* m_speedText = nullptr;
-    CCLabelBMFont* m_precisionText = nullptr;
-
-public:
-    static BotPopup* create() {
-        auto popup = new BotPopup;
-        if (popup->init()) {
-            popup->autorelease();
-            return popup;
-        }
-        delete popup;
-        return nullptr;
-    }
-
-protected:
-    CCLabelBMFont* addText(char const* text, float y) {
-        auto label = CCLabelBMFont::create(text, "bigFont.fnt");
-        label->setAnchorPoint({0.f, 0.5f});
-        label->setScale(0.45f);
-        label->setPosition({25.f, y});
-        m_mainLayer->addChild(label);
-        return label;
-    }
-
-    void addToggle(char const* text, float y, bool value, SEL_MenuHandler callback) {
-        addText(text, y);
-        auto toggle = CCMenuItemToggler::createWithStandardSprites(this, callback, 0.7f);
-        toggle->toggle(value);
-        toggle->setPosition({270.f, y});
-        m_buttonMenu->addChild(toggle);
-    }
-
-    void addButton(char const* text, CCPoint pos, SEL_MenuHandler callback) {
-        auto spr = ButtonSprite::create(text);
-        spr->setScale(0.6f);
-        auto btn = CCMenuItemSpriteExtra::create(spr, this, callback);
-        btn->setPosition(pos);
-        m_buttonMenu->addChild(btn);
-    }
-
-    void updateTexts() {
-        static char const* speeds[] = {"Fluido", "Normal", "Turbo"};
-        static char const* levels[] = {"Normal", "Alta", "Maxima"};
-        m_speedText->setString(fmt::format("Calculo: {}", speeds[bot::speed()]).c_str());
-        m_precisionText->setString(fmt::format("Precisao: {}", levels[bot::precision()]).c_str());
-    }
-
-    bool init() {
-        if (!Popup::init(320.f, 240.f)) return false;
-        this->setTitle("Config do Bot");
-
-        addToggle("Bot ligado", 180.f, bot::on(), menu_selector(BotPopup::onEnabled));
-        addToggle("Mostrar rota", 145.f, bot::showLine(), menu_selector(BotPopup::onLine));
-        m_speedText = addText("", 110.f);
-        addButton("Mudar", {265.f, 110.f}, menu_selector(BotPopup::onSpeed));
-        m_precisionText = addText("", 75.f);
-        addButton("Mudar", {265.f, 75.f}, menu_selector(BotPopup::onPrecision));
-        addButton("Apagar rotas", {160.f, 30.f}, menu_selector(BotPopup::onDelete));
-        updateTexts();
-        return true;
-    }
-
-    // isToggled ainda tem o valor antigo quando o callback roda
-    void onEnabled(CCObject* sender) {
-        bool value = !static_cast<CCMenuItemToggler*>(sender)->isToggled();
-        Mod::get()->setSavedValue<bool>("enabled", value);
-    }
-
-    void onLine(CCObject* sender) {
-        bool value = !static_cast<CCMenuItemToggler*>(sender)->isToggled();
-        Mod::get()->setSavedValue<bool>("show-line", value);
-    }
-
-    void onSpeed(CCObject*) {
-        Mod::get()->setSavedValue<int>("speed", (bot::speed() + 1) % 3);
-        updateTexts();
-    }
-
-    void onPrecision(CCObject*) {
-        Mod::get()->setSavedValue<int>("precision", (bot::precision() + 1) % 3);
-        updateTexts();
-    }
-
-    void onDelete(CCObject*) {
-        geode::createQuickPopup("Apagar rotas", "Apagar todas as rotas salvas?", "Nao", "Sim",
-            [](auto, bool yes) {
-                if (!yes) return;
-                std::error_code error;
-                std::vector<std::filesystem::path> files;
-                for (auto& entry : std::filesystem::directory_iterator(Mod::get()->getSaveDir(), error)) {
-                    auto name = entry.path().filename().string();
-                    if (name.starts_with("rota_")) files.push_back(entry.path());
-                }
-                for (auto& path : files) std::filesystem::remove(path, error);
-                bot::file.clear();
-                Notification::create("Rotas apagadas")->show();
-            });
     }
 };
 
@@ -476,6 +410,8 @@ class $modify(BotMenuLayer, MenuLayer) {
     }
 
     void onBot(CCObject*) {
-        BotPopup::create()->show();
+        bool now = !bot::on();
+        Mod::get()->setSavedValue<bool>("enabled", now);
+        Notification::create(now ? "Bot ativado" : "Bot desativado")->show();
     }
 };
