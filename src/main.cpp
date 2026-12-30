@@ -62,6 +62,10 @@ namespace bot {
     constexpr float LEAD_TICKS = 12.f;
     // Folga extra contra espinhos (todos os modos menos wave)
     constexpr float EXTRA_MARGIN = 2.5f;
+    // Folga MINIMA contra espinhos, mesmo nos trechos apertados (menos wave)
+    constexpr float MIN_SPIKE_GAP = 1.5f;
+    // Olheiro: quantos passos ele anda na frente do jogador (720 = 3 s)
+    constexpr int SCOUT_TICKS = 720;
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
@@ -69,12 +73,13 @@ namespace bot {
     std::deque<Node> path;               // path[0] = passo atual
     std::unordered_set<uint64_t> deadStates;
     std::vector<bool> best;              // melhor caminho parcial (reserva)
+    std::deque<CCPoint> deaths;          // onde o olheiro morreu (desenho)
     State last;
 
     bool enabled = false, showRoute = true, injecting = false, held = false;
     bool fakeHeld = false, fakeDead = false, ranBot = false, fresh = true;
-    int lookahead = 360, tick = 0, tier = 0, stall = 0, calm = 0, farTick = 0;
-    int bestStart = 0, bestEnd = 0;
+    int lookahead = SCOUT_TICKS, tick = 0, tier = 0, stall = 0, calm = 0, farTick = 0;
+    int bestStart = 0, bestEnd = 0, noProgress = 0, jumpBack = 60;
     double budget = 5.0, safety = 1.5, frameMs = 0;
     float dt = 0.25f, accum = 0.f;
 
@@ -85,7 +90,7 @@ namespace bot {
         budget = m->getSettingValue<double>("budget");
         safety = m->getSettingValue<double>("safety");
         showRoute = m->getSettingValue<bool>("draw-route");
-        if (lookahead < 60) lookahead = 360;
+        lookahead = std::max(lookahead, SCOUT_TICKS);
         if (budget <= 0) budget = 5.0;
     }
 
@@ -309,14 +314,17 @@ namespace bot {
                 CCRect r = ob.o->getObjectRect();
 
                 switch (ob.kind) {
-                    case Kind::Hazard:
+                    case Kind::Hazard: {
+                        float gap = fake->m_isDart ? m : std::max(m, MIN_SPIKE_GAP);
+                        CCRect safe(pos.x - h - gap, pos.y - h - gap, (h + gap) * 2, (h + gap) * 2);
                         if (ob.radius > 0) { // serras sao circulos
                             CCPoint center = ob.o->getPosition();
-                            float px = std::clamp(center.x, wide.getMinX(), wide.getMaxX());
-                            float py = std::clamp(center.y, wide.getMinY(), wide.getMaxY());
+                            float px = std::clamp(center.x, safe.getMinX(), safe.getMaxX());
+                            float py = std::clamp(center.y, safe.getMinY(), safe.getMaxY());
                             if (ccpDistance(center, ccp(px, py)) <= ob.radius) return false;
-                        } else if (wide.intersectsRect(r)) return false;
+                        } else if (safe.intersectsRect(r)) return false;
                         break;
+                    }
                     case Kind::Orb: case Kind::Dash: case Kind::Auto: {
                         if (!me.intersectsRect(r)) break;
                         if (std::find(to.used.begin(), to.used.end(), ob.o) != to.used.end()) break;
@@ -345,9 +353,12 @@ namespace bot {
                             if (wide.intersectsRect(r)) return false;
                             break;
                         }
-                        // parede na frente mata: nao chega nem perto (degrau baixo pode)
-                        if (r.getMinX() >= pos.x + h - 1.f && wide.intersectsRect(r) &&
-                            pos.y - h + 10.f < r.getMaxY() && pos.y + h - 10.f > r.getMinY()) return false;
+                        // parede na frente mata. Compara com o X ANTERIOR, senao em
+                        // velocidade alta o bot "entrava" na parede sem perceber
+                        bool flying = fake->m_isShip || fake->m_isBird || fake->m_isSwing;
+                        float step = (flying ? 4.f : 9.f) * fake->m_vehicleSize;
+                        if (r.getMinX() >= from.pos.x + h - 1.f && wide.intersectsRect(r) &&
+                            pos.y - h + step < r.getMaxY() && pos.y + h - step > r.getMinY()) return false;
                         if (!me.intersectsRect(r)) break;
                         fake->collidedWithObject(dt, ob.o, r, false);
                         if (fakeDead) return false;
@@ -375,7 +386,7 @@ namespace bot {
         mix(std::llround(s.yv * q * 5));
         mix(s.held | s.armed << 1 | s.upside << 2 | s.ground << 3 | s.ship << 4 | s.bird << 5 |
             s.ball << 6 | s.dart << 7 | s.robot << 8 | s.spider << 9 | s.swing << 10 |
-            s.dashing << 11 | s.buffered << 12 | s.boosted << 13);
+            s.dashing << 11 | s.buffered << 12 | s.boosted << 13 | s.accelerating << 14);
         mix(std::llround(s.size * 10));
         mix(std::llround(s.speed * 10));
         mix(s.usedCount);
@@ -397,6 +408,24 @@ namespace bot {
                 float gap = ob.x - ob.hw - front;
                 if (gap < 0.f || gap > lead) continue;
                 if (std::abs(ob.y - s.pos.y) < ob.hh + h - 2.f) return true; // -2 ignora o chao
+            }
+        }
+        return false;
+    }
+
+    // true = tem "teto" baixo (corredor): o cubo deve preferir SEGURAR
+    bool corridor(State const& s) {
+        float h = 15.f * (s.size > 0 ? s.size : 1.f);
+        float up = s.upside ? -1.f : 1.f;
+        int first = std::max(0, int((s.pos.x - h) / CELL));
+        int lastCell = std::min(int((s.pos.x + 90.f) / CELL), int(cells.size()) - 1);
+        for (int c = first; c <= lastCell; c++) {
+            for (auto const& ob : cells[c]) {
+                if (ob.kind != Kind::Hazard && ob.kind != Kind::Solid) continue;
+                if (ob.o->m_isGroupDisabled) continue;
+                if (ob.x + ob.hw < s.pos.x - h || ob.x - ob.hw > s.pos.x + 90.f) continue;
+                float above = (ob.y - s.pos.y) * up - ob.hh - h; // vao acima da cabeca
+                if (above > 0.f && above < 75.f) return true;
             }
         }
         return false;
@@ -474,8 +503,13 @@ namespace bot {
             if (padAhead(s)) return false;
             bool jump = obstacleAhead(s);
             if (s.ball || s.spider) return jump && !s.held; // precisa de clique novo
+            if (!s.robot && s.held && corridor(s)) return true;
             return jump;
         }
+        // ROBO no ar: continua segurando (pulo alto); o retrocesso testa soltar antes
+        if (s.robot) return s.held;
+        // CUBO em corredor: mantem o botao apertado (hold)
+        if (!s.ball && !s.spider && s.held && corridor(s)) return true;
         return false;
     }
 
@@ -488,15 +522,23 @@ namespace bot {
         for (size_t i = 0; i + 1 < path.size(); i++) best.push_back(path[i].input);
     }
 
-    // Aprofunda o caminho ate o limite de tempo; continua no proximo passo
+    // O OLHEIRO: anda na frente do jogador ate SCOUT_TICKS; continua no proximo passo
     void search() {
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
         auto spent = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
-        double limit = path.size() < 30 ? budget * 4 : budget;
+        double limit = path.size() < 120 ? budget * 4 : budget;
 
         for (int it = 0; int(path.size()) <= lookahead; it++) {
             if (it >= 2 && frameMs + spent() > limit) break;
+            // corredor sem saida: volta um pedaco grande e tenta outra rota
+            if (++noProgress > 1500 && path.size() > size_t(jumpBack) + 1) {
+                remember();
+                path.resize(path.size() - jumpBack);
+                jumpBack = jumpBack >= 480 ? 60 : jumpBack * 2;
+                noProgress = 0;
+                continue;
+            }
             Node& n = path.back();
             int t = tick + int(path.size()) - 1;
             int options = t % grid() == 0 ? 2 : 1;
@@ -522,27 +564,32 @@ namespace bot {
             n.input = in;
             stall++;
             State next;
-            if (!advance(n.s, in, next) || deadStates.count(key(next, t + 1))) continue;
+            if (!advance(n.s, in, next)) {
+                deaths.push_back(fake->getPosition());
+                if (deaths.size() > 40) deaths.pop_front();
+                continue;
+            }
+            if (deadStates.count(key(next, t + 1))) continue;
             path.push_back({next});
-            if (t + 1 > farTick) { farTick = t + 1; stall = 0; }
+            if (t + 1 > farTick) { farTick = t + 1; stall = noProgress = 0; jumpBack = 60; }
         }
         if (deadStates.size() > 300000) deadStates.clear();
         frameMs += spent();
     }
 
-    // Confere o comeco do plano (pega objetos que se moveram ou sumiram)
+    // Confere o plano ate perto do fim (pega objetos que se moveram ou sumiram)
     void validate() {
         State tmp;
         int keep = tier;
         tier = 3; // so descarta se for morte de verdade
-        for (size_t i = 0; i + 1 < path.size() && i < 48; i++) {
+        for (size_t i = 0; i + 1 < path.size() && i < 96; i++) {
             if (advance(path[i].s, path[i].input, tmp)) continue;
             path.resize(i + 1);
             path.back().tried = 0;
             deadStates.clear();
             bestEnd = 0;
             farTick = tick + int(i);
-            stall = 0;
+            stall = noProgress = 0;
             break;
         }
         tier = keep;
@@ -583,7 +630,8 @@ namespace bot {
         deadStates.clear();
         bestEnd = 0;
         farTick = tick;
-        stall = 0;
+        stall = noProgress = 0;
+        jumpBack = 60;
     }
 
     void press(GJBaseGameLayer* layer, bool down) {
@@ -596,18 +644,23 @@ namespace bot {
     void drawRoute() {
         if (!line) return;
         line->clear();
-        if (!showRoute) return;
+        if (!showRoute || path.empty()) return;
         for (size_t i = 4; i < path.size(); i += 4) {
             line->drawSegment(path[i - 4].s.pos, path[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
         }
+        // vermelho: onde o olheiro morreu; azul: o olheiro
+        for (auto const& p : deaths) line->drawDot(p, 2.5f, ccc4f(1.f, 0.1f, 0.1f, 0.8f));
+        line->drawDot(path.back().s.pos, 7.f, ccc4f(0.1f, 0.6f, 1.f, 0.9f));
     }
 
     void reset() {
         path.clear();
         deadStates.clear();
         best.clear();
+        deaths.clear();
         last = State{};
-        tick = tier = stall = calm = farTick = bestStart = bestEnd = 0;
+        tick = tier = stall = calm = farTick = bestStart = bestEnd = noProgress = 0;
+        jumpBack = 60;
         held = false;
         fresh = true;
         if (line) line->clear();
