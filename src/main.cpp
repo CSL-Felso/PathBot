@@ -98,7 +98,8 @@ namespace bot {
     int grid() { return tier == 0 ? 4 : tier == 1 ? 2 : 1; } // passos entre decisoes
     float margin() { // nunca negativa: encolher o espinho faz o bot morrer
         float base = tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
-        if (fake->m_isDart || tier >= 2) return base; // wave continua igual
+        if (fake->m_isDart) return base; // wave continua igual
+        if (tier >= 2) return std::max(base, .5f); // os outros nunca encostam
         return base + (tier == 0 ? EXTRA_MARGIN : 1.f);
     }
 
@@ -198,10 +199,14 @@ namespace bot {
             fake->m_isUpsideDown = flipped;
             fake->m_yVelocity *= 0.5;
         };
+        // na ball o pad impulsiona so 60% (sem isso o bot acha que vai bater no teto)
+        double pad = fake->m_isBall ? size * 0.6 : size;
+        if (t == GameObjectType::YellowJumpPad || t == GameObjectType::PinkJumpPad ||
+            t == GameObjectType::RedJumpPad) fake->m_isOnGround = false;
         switch (t) {
-            case GameObjectType::YellowJumpPad: fake->m_yVelocity = up * 16.0 * size; break;
-            case GameObjectType::PinkJumpPad: fake->m_yVelocity = up * 10.4 * size; break;
-            case GameObjectType::RedJumpPad: fake->m_yVelocity = up * 20.0 * size; break;
+            case GameObjectType::YellowJumpPad: fake->m_yVelocity = up * 16.0 * pad; break;
+            case GameObjectType::PinkJumpPad: fake->m_yVelocity = up * 10.4 * pad; break;
+            case GameObjectType::RedJumpPad: fake->m_yVelocity = up * 20.0 * pad; break;
             case GameObjectType::GravityPad:
                 fake->m_isUpsideDown = !fake->m_isUpsideDown;
                 fake->m_yVelocity = up * 9.0 * size;
@@ -340,6 +345,9 @@ namespace bot {
                             if (wide.intersectsRect(r)) return false;
                             break;
                         }
+                        // parede na frente mata: nao chega nem perto (degrau baixo pode)
+                        if (r.getMinX() >= pos.x + h - 1.f && wide.intersectsRect(r) &&
+                            pos.y - h + 10.f < r.getMaxY() && pos.y + h - 10.f > r.getMinY()) return false;
                         if (!me.intersectsRect(r)) break;
                         fake->collidedWithObject(dt, ob.o, r, false);
                         if (fakeDead) return false;
@@ -394,6 +402,27 @@ namespace bot {
         return false;
     }
 
+    // true = tem pad logo a frente: primeiro testa passar por ele sem clicar
+    bool padAhead(State const& s) {
+        float h = 15.f * (s.size > 0 ? s.size : 1.f);
+        float front = s.pos.x + h;
+        float reach = s.dx * LEAD_TICKS + 30.f;
+        int first = std::max(0, int((s.pos.x - h) / CELL));
+        int lastCell = std::min(int((front + reach) / CELL), int(cells.size()) - 1);
+        for (int c = first; c <= lastCell; c++) {
+            for (auto const& ob : cells[c]) {
+                if (ob.kind != Kind::Auto || ob.o->m_isGroupDisabled) continue;
+                auto t = ob.o->m_objectType;
+                if (t != GameObjectType::YellowJumpPad && t != GameObjectType::PinkJumpPad &&
+                    t != GameObjectType::RedJumpPad && t != GameObjectType::GravityPad) continue;
+                if (std::find(s.used.begin(), s.used.end(), ob.o) != s.used.end()) continue;
+                if (ob.x + ob.hw < s.pos.x - h || ob.x - ob.hw > front + reach) continue;
+                if (std::abs(ob.y - s.pos.y) < ob.hh + h + 2.f) return true;
+            }
+        }
+        return false;
+    }
+
     // Centro do vao livre logo a frente (nave, UFO e swing voam longe dos espinhos)
     float gapCenter(State const& s) {
         static std::vector<std::pair<float, float>> blocked;
@@ -441,6 +470,8 @@ namespace bot {
             return push && !s.held; // UFO e swing agem no clique
         }
         if (s.ground && !s.dashing) {
+            // solta e simula o voo do pad; se morrer, o retrocesso testa o clique
+            if (padAhead(s)) return false;
             bool jump = obstacleAhead(s);
             if (s.ball || s.spider) return jump && !s.held; // precisa de clique novo
             return jump;
