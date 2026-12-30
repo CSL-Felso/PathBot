@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
@@ -25,11 +26,15 @@ using namespace geode::prelude;
     X(double, yv, m_yVelocity) X(double, gravity, m_gravity) X(double, yStart, m_yStart) \
     X(double, speedMul, m_speedMultiplier) X(double, accel, m_accelerationOrSpeed) \
     X(double, fall, m_fallSpeed) X(double, total, m_totalTime) X(double, lastJump, m_lastJumpTime) \
+    X(double, landTime, m_lastLandTime) \
     X(float, gravityMod, m_gravityMod) X(float, speed, m_playerSpeed) X(float, size, m_vehicleSize) \
-    X(CCPoint, mpos, m_position) \
+    X(CCPoint, mpos, m_position) X(CCPoint, lastPos, m_lastPosition) \
+    X(CCPoint, groundPos, m_lastGroundedPos) \
     X(bool, ship, m_isShip) X(bool, bird, m_isBird) X(bool, ball, m_isBall) X(bool, dart, m_isDart) \
     X(bool, robot, m_isRobot) X(bool, spider, m_isSpider) X(bool, swing, m_isSwing) \
     X(bool, upside, m_isUpsideDown) X(bool, ground, m_isOnGround) X(bool, onSlope, m_isOnSlope) \
+    X(bool, ground2, m_isOnGround2) X(bool, ground3, m_isOnGround3) X(bool, ground4, m_isOnGround4) \
+    X(bool, touchedRing, m_touchedRing) X(bool, everJumped, m_hasEverJumped) \
     X(bool, buffered, m_jumpBuffered) X(bool, wasBuffered, m_wasJumpBuffered) \
     X(bool, stateBuffered, m_stateJumpBuffered) X(bool, robotJump, m_wasRobotJump) \
     X(bool, boosted, m_maybeIsBoosted) X(bool, falling, m_maybeIsFalling) \
@@ -55,6 +60,8 @@ namespace bot {
     // CUBO: quantos passos ANTES de encostar no obstaculo ele pula (240 passos = 1 s).
     // Ainda pulando tarde? aumente (14, 16). Pulando cedo? diminua (10, 8).
     constexpr float LEAD_TICKS = 12.f;
+    // Folga extra contra espinhos (todos os modos menos wave)
+    constexpr float EXTRA_MARGIN = 2.5f;
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
@@ -90,7 +97,9 @@ namespace bot {
     // Niveis de precisao: sobe sozinho quando o trecho e apertado
     int grid() { return tier == 0 ? 4 : tier == 1 ? 2 : 1; } // passos entre decisoes
     float margin() { // nunca negativa: encolher o espinho faz o bot morrer
-        return tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
+        float base = tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
+        if (fake->m_isDart || tier >= 2) return base; // wave continua igual
+        return base + (tier == 0 ? EXTRA_MARGIN : 1.f);
     }
 
     bool isOrb(GameObjectType t) {
@@ -279,8 +288,12 @@ namespace bot {
         float m = margin();
         int first = std::max(0, int((pos.x - 20.f) / CELL));
         int lastCell = std::min(int((pos.x + 20.f) / CELL), int(cells.size()) - 1);
+        // passo 0: blocos e rampas (ajustam a posicao); passo 1: espinhos, orbs e portais
+        for (int pass = 0; pass < 2; pass++)
         for (int c = first; c <= lastCell; c++) {
             for (auto const& ob : cells[c]) {
+                bool ground = ob.kind == Kind::Solid || ob.kind == Kind::Slope;
+                if (ground != (pass == 0)) continue;
                 pos = fake->getPosition();
                 // descarte rapido antes de pedir o retangulo ao jogo
                 if (std::abs(ob.x - pos.x) > ob.hw + 60.f || std::abs(ob.y - pos.y) > ob.hh + 90.f) continue;
@@ -358,6 +371,7 @@ namespace bot {
         mix(std::llround(s.size * 10));
         mix(std::llround(s.speed * 10));
         mix(s.usedCount);
+        if (s.robot) mix(std::llround(s.accel * 100)); // tempo de pulo do robo
         return h;
     }
 
@@ -376,6 +390,60 @@ namespace bot {
                 if (gap < 0.f || gap > lead) continue;
                 if (std::abs(ob.y - s.pos.y) < ob.hh + h - 2.f) return true; // -2 ignora o chao
             }
+        }
+        return false;
+    }
+
+    // Centro do vao livre logo a frente (nave, UFO e swing voam longe dos espinhos)
+    float gapCenter(State const& s) {
+        static std::vector<std::pair<float, float>> blocked;
+        float h = 15.f * (s.size > 0 ? s.size : 1.f);
+        // olha longe primeiro; se o corredor inclina demais, olha mais perto
+        for (float ahead : {120.f, 75.f, 30.f}) {
+            blocked.clear();
+            float left = s.pos.x - h, right = s.pos.x + ahead;
+            int first = std::max(0, int(left / CELL));
+            int lastCell = std::min(int(right / CELL), int(cells.size()) - 1);
+            for (int c = first; c <= lastCell; c++) {
+                for (auto const& ob : cells[c]) {
+                    if (ob.kind != Kind::Hazard && ob.kind != Kind::Solid && ob.kind != Kind::Slope) continue;
+                    if (ob.o->m_isGroupDisabled) continue;
+                    if (ob.x + ob.hw < left || ob.x - ob.hw > right) continue;
+                    blocked.emplace_back(ob.y - ob.hh, ob.y + ob.hh);
+                }
+            }
+            std::sort(blocked.begin(), blocked.end());
+            float low = s.floorY, center = 0.f, bestDist = 1e9f;
+            auto consider = [&](float top) {
+                if (top - low < h * 2.f) return; // nao cabe
+                float dist = s.pos.y < low ? low - s.pos.y : s.pos.y > top ? s.pos.y - top : 0.f;
+                if (dist < bestDist) { bestDist = dist; center = (low + top) / 2.f; }
+            };
+            for (auto const& [bottom, top] : blocked) {
+                consider(std::min(bottom, s.ceilY));
+                low = std::max(low, top);
+            }
+            consider(s.ceilY);
+            if (bestDist < 1e9f) return center;
+        }
+        return s.pos.y;
+    }
+
+    // Qual botao testar PRIMEIRO (o outro so e testado se este morrer)
+    bool preference(State const& s, int options) {
+        if (s.dart) return s.held; // wave: igual antes
+        if (options == 1) return s.held;
+        if (s.ship || s.bird || s.swing) {
+            float predicted = s.pos.y + float(s.yv) * 4.f;
+            float target = gapCenter(s);
+            bool push = s.upside ? predicted > target : predicted < target;
+            if (s.ship) return push;
+            return push && !s.held; // UFO e swing agem no clique
+        }
+        if (s.ground && !s.dashing) {
+            bool jump = obstacleAhead(s);
+            if (s.ball || s.spider) return jump && !s.held; // precisa de clique novo
+            return jump;
         }
         return false;
     }
@@ -418,12 +486,7 @@ namespace bot {
                 stall = calm = 0;
                 continue;
             }
-            // nave/wave mantem o botao; os outros modos preferem soltar
-            bool preferred = (options == 1 || n.s.ship || n.s.dart) && n.s.held;
-            // cubo no chao: tenta pular ANTES, sem esperar o ultimo instante
-            bool cube = !(n.s.ship || n.s.bird || n.s.ball || n.s.dart ||
-                n.s.robot || n.s.spider || n.s.swing);
-            if (options == 2 && cube && n.s.ground && !n.s.dashing) preferred = obstacleAhead(n.s);
+            bool preferred = preference(n.s, options);
             bool in = n.tried++ == 0 ? preferred : !preferred;
             n.input = in;
             stall++;
@@ -454,16 +517,24 @@ namespace bot {
         tier = keep;
     }
 
+    // Modo, gravidade ou tamanho diferentes do previsto
+    bool formChanged(PlayerObject* r, State const& s) {
+        return r->m_isShip != s.ship || r->m_isBird != s.bird || r->m_isBall != s.ball ||
+            r->m_isDart != s.dart || r->m_isRobot != s.robot || r->m_isSpider != s.spider ||
+            r->m_isSwing != s.swing || r->m_isUpsideDown != s.upside ||
+            std::abs(r->m_vehicleSize - s.size) > 0.01f;
+    }
+
     bool diverged(PlayerObject* r, State const& s) {
         CCPoint p = r->getPosition();
         return std::abs(p.y - s.pos.y) > 1.f || std::abs(p.x - s.pos.x) > 4.f ||
-            std::abs(r->m_yVelocity - s.yv) > 1.0 || r->m_isUpsideDown != s.upside ||
-            r->m_isShip != s.ship || r->m_isDart != s.dart || r->m_isBall != s.ball;
+            std::abs(r->m_yVelocity - s.yv) > 1.0 || formChanged(r, s);
     }
 
     // Recomeca o plano a partir do jogador real
     void replan(PlayerObject* real) {
         State s = last;
+        bool changed = !fresh && formChanged(real, s);
         fake->copyAttributes(real);
         fake->m_holdingButtons = real->m_holdingButtons;
         fakeHeld = held;
@@ -471,7 +542,11 @@ namespace bot {
         s.held = held;
         s.armed = s.armed && held;
         s.dashing = real->m_isDashing;
-        if (fresh) setBounds(s, s.pos.y, s.ball, s.spider);
+        if (changed) { // a previsao errou um portal: deixa ele ser ativado de novo
+            s.used.fill(nullptr);
+            s.usedCount = 0;
+        }
+        if (fresh || changed) setBounds(s, s.pos.y, s.ball, s.spider);
         fresh = false;
         path.assign(1, Node{s});
         deadStates.clear();
