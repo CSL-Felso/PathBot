@@ -42,6 +42,7 @@ namespace bot {
 #undef DECL
         CCPoint pos;
         float floorY = 90.f, ceilY = 390.f, dashSlope = 0.f;
+        float dx = 1.3f; // quanto o jogador anda em X por passo
         std::array<GameObject*, 8> used{}; // orbs/pads/portais ja ativados
         int usedCount = 0;
         bool held = false, armed = false, dashing = false; // armed: clique ainda ativa orb
@@ -51,6 +52,9 @@ namespace bot {
     struct Obj { GameObject* o; Kind kind; float x, y, hw, hh, radius; };
 
     constexpr float CELL = 60.f;
+    // CUBO: quantos passos ANTES de encostar no obstaculo ele pula (240 passos = 1 s).
+    // Ainda pulando tarde? aumente (14, 16). Pulando cedo? diminua (10, 8).
+    constexpr float LEAD_TICKS = 12.f;
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
@@ -85,8 +89,8 @@ namespace bot {
 
     // Niveis de precisao: sobe sozinho quando o trecho e apertado
     int grid() { return tier == 0 ? 4 : tier == 1 ? 2 : 1; } // passos entre decisoes
-    float margin() {
-        return tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? 0.f : -1.5f;
+    float margin() { // nunca negativa: encolher o espinho faz o bot morrer
+        return tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
     }
 
     bool isOrb(GameObjectType t) {
@@ -245,6 +249,7 @@ namespace bot {
         fake->m_isOnGround = false;
 
         CCPoint pos = fake->getPosition();
+        if (pos.x > from.pos.x) to.dx = pos.x - from.pos.x;
         if (to.dashing) {
             if (!in) to.dashing = false;
             else {
@@ -356,6 +361,25 @@ namespace bot {
         return h;
     }
 
+    // true = ha espinho ou bloco logo a frente, na altura do cubo
+    bool obstacleAhead(State const& s) {
+        float h = 15.f * (s.size > 0 ? s.size : 1.f);
+        float front = s.pos.x + h;
+        float lead = s.dx * LEAD_TICKS; // acompanha a velocidade do nivel
+        int first = std::max(0, int(front / CELL));
+        int lastCell = std::min(int((front + lead) / CELL), int(cells.size()) - 1);
+        for (int c = first; c <= lastCell; c++) {
+            for (auto const& ob : cells[c]) {
+                if (ob.kind != Kind::Hazard && ob.kind != Kind::Solid) continue;
+                if (ob.o->m_isGroupDisabled) continue;
+                float gap = ob.x - ob.hw - front;
+                if (gap < 0.f || gap > lead) continue;
+                if (std::abs(ob.y - s.pos.y) < ob.hh + h - 2.f) return true; // -2 ignora o chao
+            }
+        }
+        return false;
+    }
+
     void remember() {
         int end = tick + int(path.size());
         if (end <= bestEnd) return;
@@ -396,6 +420,10 @@ namespace bot {
             }
             // nave/wave mantem o botao; os outros modos preferem soltar
             bool preferred = (options == 1 || n.s.ship || n.s.dart) && n.s.held;
+            // cubo no chao: tenta pular ANTES, sem esperar o ultimo instante
+            bool cube = !(n.s.ship || n.s.bird || n.s.ball || n.s.dart ||
+                n.s.robot || n.s.spider || n.s.swing);
+            if (options == 2 && cube && n.s.ground && !n.s.dashing) preferred = obstacleAhead(n.s);
             bool in = n.tried++ == 0 ? preferred : !preferred;
             n.input = in;
             stall++;
