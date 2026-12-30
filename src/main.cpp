@@ -10,6 +10,10 @@
 
 using namespace geode::prelude;
 
+// Bot preditivo: so pula quando ficar parado mataria, e procura um pulo seguro.
+// Orbs: amarela, rosa, vermelha, azul, verde e preta.
+// Tambem preve pads e portais de modo, gravidade, tamanho e velocidade.
+// Limites: nao preve dash/spider/teleport orbs, portais, slopes, dual nem objetos em movimento.
 namespace bot {
     struct Obj {
         GameObject* obj;
@@ -17,10 +21,10 @@ namespace bot {
         bool hazard;
         float radius;
         bool orb;
-        bool padOrPortal;
+        bool autoUse; // pad ou portal: ativa so de encostar
     };
     struct Click { int at, hold; };
-    struct Result { int steps, orbIn, orbOut; bool full; };
+    struct Result { int steps, orbIn, orbOut; bool full; }; // orbIn/Out: orb tocada sem clicar
 
     bool isOrb(GameObjectType t) {
         return t == GameObjectType::YellowJumpRing || t == GameObjectType::PinkJumpRing ||
@@ -28,40 +32,46 @@ namespace bot {
             t == GameObjectType::GreenRing || t == GameObjectType::DropRing;
     }
 
-    bool isPadOrPortal(GameObjectType t) {
-        return t == GameObjectType::YellowJumpPad || t == GameObjectType::PinkJumpPad ||
-            t == GameObjectType::RedJumpPad || t == GameObjectType::GravityPad ||
-            t == GameObjectType::InverseGravityPortal || t == GameObjectType::NormalGravityPortal ||
-            t == GameObjectType::ShipPortal || t == GameObjectType::CubePortal ||
-            t == GameObjectType::BallPortal || t == GameObjectType::UfoPortal ||
-            t == GameObjectType::WavePortal || t == GameObjectType::RobotPortal ||
-            t == GameObjectType::SpiderPortal || t == GameObjectType::SwingPortal;
+    bool isAuto(GameObject* o) {
+        int id = o->m_objectID;
+        if (id == 200 || id == 201 || id == 202 || id == 203 || id == 1334) return true;
+        switch (o->m_objectType) {
+            case GameObjectType::YellowJumpPad: case GameObjectType::PinkJumpPad:
+            case GameObjectType::RedJumpPad: case GameObjectType::GravityPad:
+            case GameObjectType::InverseGravityPortal: case GameObjectType::NormalGravityPortal:
+            case GameObjectType::CubePortal: case GameObjectType::ShipPortal:
+            case GameObjectType::BallPortal: case GameObjectType::UfoPortal:
+            case GameObjectType::WavePortal: case GameObjectType::RobotPortal:
+            case GameObjectType::SpiderPortal: case GameObjectType::SwingPortal:
+            case GameObjectType::MiniSizePortal: case GameObjectType::RegularSizePortal:
+                return true;
+            default: return false;
+        }
     }
 
     PlayerObject* fake = nullptr;
-    std::vector<GameObject*> objects;
-    std::vector<Obj> nearby;
+    std::vector<GameObject*> objects; // ordenados por X
+    std::vector<Obj> nearby;          // reaproveitado, evita alocar toda hora
 
-    std::vector<GameObject*> usedOrbs;
-    int orbForce = 100, tests = 0, bestSteps = 0;
+    std::vector<GameObject*> usedOrbs; // orbs que o jogador real ja usou
+    int tests = 0, bestSteps = 0;
     std::vector<Click> bestClicks;
 
-    // Configuracoes padrao mais agressivas para Extreme Demons
+    // Configuracoes (lidas uma vez por tentativa, nao a cada passo)
     bool enabled = false;
-    int horizon = 144, precision = 1, margin = 1, maxTests = 200;
+    int horizon = 144, precision = 4, margin = 4, maxTests = 40;
 
     int tick = 0, pressAt = -1, releaseAt = -1, holdTime = 2;
     bool fakeDead = false, held = false, injecting = false, used = false;
-    float dt = 1.0f / 240.0f;
+    float dt = 0.25f;
 
     void loadSettings() {
         auto m = Mod::get();
         enabled = m->getSettingValue<bool>("enabled");
         horizon = m->getSettingValue<int64_t>("horizon");
-        precision = std::max<int>(1, m->getSettingValue<int64_t>("precision"));
+        precision = m->getSettingValue<int64_t>("precision");
         margin = m->getSettingValue<int64_t>("margin");
-        maxTests = std::max<int>(100, m->getSettingValue<int64_t>("max-tests"));
-        orbForce = m->getSettingValue<int64_t>("orb-force");
+        maxTests = m->getSettingValue<int64_t>("max-tests");
     }
 
     bool active() {
@@ -101,10 +111,12 @@ namespace bot {
         f->m_isDead = false;
     }
 
+    // Pega so os objetos que o jogador consegue alcancar nesta busca
     void gather(PlayerObject* real) {
         nearby.clear();
         float x = real->getPositionX();
-        float end = x + horizon * 2 * 2.7f + 80.f;
+        // ~2.7 unidades por passo cobre ate a velocidade maxima
+        float end = x + horizon * 2 * 2.7f + 60.f;
         auto it = std::lower_bound(objects.begin(), objects.end(), x - 120.f,
             [](GameObject* o, float v) { return o->getPositionX() < v; });
         for (; it != objects.end() && (*it)->getPositionX() < end; ++it) {
@@ -122,52 +134,72 @@ namespace bot {
                 auto c = o->getPosition();
                 rect = CCRect(c.x - radius, c.y - radius, radius * 2, radius * 2);
             }
-            nearby.push_back({o, rect, hazard, radius, isOrb(t), isPadOrPortal(t)});
+            nearby.push_back({o, rect, hazard, radius, isOrb(t), isAuto(o)});
         }
         std::sort(nearby.begin(), nearby.end(),
             [](Obj const& a, Obj const& b) { return a.rect.getMinX() < b.rect.getMinX(); });
     }
 
+    // Efeito aproximado de cada orb na velocidade vertical
     void useOrb(GameObjectType t) {
         double up = fake->m_isUpsideDown ? -1.0 : 1.0;
-        double v = 11.18 * orbForce / 100.0;
+        double v = 11.18;
         if (fake->m_vehicleSize < 1.f) v *= 0.8;
         if (fake->m_isBall) v *= 0.7;
         if (t == GameObjectType::YellowJumpRing) fake->m_yVelocity = up * v;
         else if (t == GameObjectType::PinkJumpRing) fake->m_yVelocity = up * v * 0.72;
         else if (t == GameObjectType::RedJumpRing) fake->m_yVelocity = up * v * 1.38;
         else if (t == GameObjectType::DropRing) fake->m_yVelocity = -up * 15.0;
-        else {
+        else { // azul e verde invertem a gravidade
             fake->m_isUpsideDown = !fake->m_isUpsideDown;
             fake->m_yVelocity = t == GameObjectType::GravityRing ? up * v * 0.4 : -up * v;
         }
         fake->m_isOnGround = false;
     }
 
-    void applyPadOrPortal(GameObjectType t) {
-        double up = fake->m_isUpsideDown ? -1.0 : 1.0;
-        if (t == GameObjectType::YellowJumpPad) fake->m_yVelocity = up * 11.18 * 1.25;
-        else if (t == GameObjectType::PinkJumpPad) fake->m_yVelocity = up * 11.18 * 0.85;
-        else if (t == GameObjectType::RedJumpPad) fake->m_yVelocity = up * 11.18 * 1.65;
-        else if (t == GameObjectType::GravityPad) {
-            fake->m_isUpsideDown = !fake->m_isUpsideDown;
-            fake->m_yVelocity = -up * 4.5;
-        } else if (t == GameObjectType::InverseGravityPortal) fake->m_isUpsideDown = true;
-        else if (t == GameObjectType::NormalGravityPortal) fake->m_isUpsideDown = false;
-        else if (t == GameObjectType::ShipPortal) fake->m_isShip = true;
-        else if (t == GameObjectType::CubePortal) {
-            fake->m_isShip = fake->m_isBall = fake->m_isBird = fake->m_isDart = false;
-        } else if (t == GameObjectType::BallPortal) fake->m_isBall = true;
-        else if (t == GameObjectType::UfoPortal) fake->m_isBird = true;
-        else if (t == GameObjectType::WavePortal) fake->m_isDart = true;
-        fake->m_isOnGround = false;
+    void setMode(GameObjectType t) {
+        fake->m_isShip = t == GameObjectType::ShipPortal;
+        fake->m_isBall = t == GameObjectType::BallPortal;
+        fake->m_isBird = t == GameObjectType::UfoPortal;
+        fake->m_isDart = t == GameObjectType::WavePortal;
+        fake->m_isRobot = t == GameObjectType::RobotPortal;
+        fake->m_isSpider = t == GameObjectType::SpiderPortal;
+        fake->m_isSwing = t == GameObjectType::SwingPortal;
     }
 
+    void useAuto(GameObject* o) {
+        int id = o->m_objectID;
+        if (id == 200) { fake->m_playerSpeed = 0.7f; return; }
+        if (id == 201) { fake->m_playerSpeed = 0.9f; return; }
+        if (id == 202) { fake->m_playerSpeed = 1.1f; return; }
+        if (id == 203) { fake->m_playerSpeed = 1.3f; return; }
+        if (id == 1334) { fake->m_playerSpeed = 1.6f; return; }
+
+        auto t = o->m_objectType;
+        double up = fake->m_isUpsideDown ? -1.0 : 1.0;
+        double size = fake->m_vehicleSize < 1.f ? 0.8 : 1.0;
+        switch (t) {
+            case GameObjectType::YellowJumpPad: fake->m_yVelocity = up * 16.0 * size; break;
+            case GameObjectType::PinkJumpPad: fake->m_yVelocity = up * 10.4 * size; break;
+            case GameObjectType::RedJumpPad: fake->m_yVelocity = up * 20.0 * size; break;
+            case GameObjectType::GravityPad:
+                fake->m_isUpsideDown = !fake->m_isUpsideDown;
+                fake->m_yVelocity = up * 9.0 * size;
+                break;
+            case GameObjectType::InverseGravityPortal: fake->m_isUpsideDown = true; break;
+            case GameObjectType::NormalGravityPortal: fake->m_isUpsideDown = false; break;
+            case GameObjectType::MiniSizePortal: fake->m_vehicleSize = 0.6f; fake->setScale(0.6f); break;
+            case GameObjectType::RegularSizePortal: fake->m_vehicleSize = 1.f; fake->setScale(1.f); break;
+            default: setMode(t); break;
+        }
+    }
+
+    // Simula o futuro seguindo uma lista de cliques
     Result simulate(PlayerObject* real, std::vector<Click> const& clicks) {
         copyState(real);
         fakeDead = false;
         tests++;
-        bool h = false, armed = false;
+        bool h = false, armed = false; // armed: clique ainda pode ativar uma orb
         size_t first = 0, next = 0;
         int limit = horizon + (clicks.empty() ? 0 : clicks.back().at);
         std::vector<GameObject*> touched = usedOrbs;
@@ -203,14 +235,14 @@ namespace bot {
 
             for (size_t j = first; j < nearby.size(); j++) {
                 auto const& o = nearby[j];
-                if (o.rect.getMinX() > mine.getMaxX()) break;
+                if (o.rect.getMinX() > mine.getMaxX()) break; // o resto esta longe
                 if (!mine.intersectsRect(o.rect)) continue;
 
-                if (o.padOrPortal) {
-                    bool done = std::find(touched.begin(), touched.end(), o.obj) != touched.end();
-                    if (!done) {
-                        applyPadOrPortal(o.obj->m_objectType);
+                if (o.autoUse) {
+                    if (std::find(touched.begin(), touched.end(), o.obj) == touched.end()) {
+                        useAuto(o.obj);
                         touched.push_back(o.obj);
+                        mine = fake->getObjectRect();
                     }
                     continue;
                 }
@@ -229,7 +261,7 @@ namespace bot {
                     }
                     continue;
                 }
-                if (o.radius > 0) {
+                if (o.radius > 0) { // serras sao circulos
                     auto c = o.obj->getPosition();
                     float px = std::clamp(c.x, mine.getMinX(), mine.getMaxX());
                     float py = std::clamp(c.y, mine.getMinY(), mine.getMaxY());
@@ -250,12 +282,13 @@ namespace bot {
         return end(limit);
     }
 
+    // Procura o momento de clicar nas orbs do caminho (ate 3 cliques)
     bool extend(PlayerObject* real, std::vector<Click>& c, Result r) {
         if (r.orbIn < 0 || c.size() >= 3) return false;
         int t = r.orbIn;
         if (!c.empty()) t = std::max(t, c.back().at + c.back().hold + 1);
         int from = -1, to = -1;
-        for (; t <= r.orbOut && tests < maxTests; t += 1) {
+        for (; t <= r.orbOut && tests < maxTests; t += 2) {
             c.push_back({t, 2});
             auto next = simulate(real, c);
             if (next.full) {
@@ -270,7 +303,7 @@ namespace bot {
             c.pop_back();
         }
         if (from < 0) return false;
-        c.push_back({(from + to) / 2, 2});
+        c.push_back({(from + to) / 2, 2}); // meio da janela segura
         return true;
     }
 
@@ -289,10 +322,11 @@ namespace bot {
         int death = base.steps;
         bestSteps = death;
 
+        // Primeiro: da para resolver so clicando numa orb?
         if (extend(real, c, base)) return schedule(c.front());
 
         bool holdModes = real->m_isShip || real->m_isDart || real->m_isRobot || real->m_isSwing;
-        std::vector<int> holds = holdModes ? std::vector<int>{4, 12, 25, 45} : std::vector<int>{2};
+        std::vector<int> holds = holdModes ? std::vector<int>{6, 20, 50} : std::vector<int>{2};
 
         for (int d = std::max(death - 1, 0); tests < maxTests; d = std::max(d - precision, 0)) {
             for (int hold : holds) {
@@ -317,15 +351,14 @@ namespace bot {
         held = down;
     }
 
-    void step(GJBaseGameLayer* layer, PlayerObject* player, float delta) {
+    void step(GJBaseGameLayer* layer, PlayerObject* player) {
         used = true;
-        if (delta > 0.0f) dt = delta;
         if (releaseAt >= 0 && tick >= releaseAt) {
             press(layer, false);
             releaseAt = -1;
         }
-        // Recalcula a cada 2 passos (cubo) ou todo passo (ship/wave)
-        int interval = (player->m_isShip || player->m_isDart) ? 1 : 2;
+        // So calcula a cada 8 passos (4 na nave/wave) e sem pulo ja marcado
+        int interval = (player->m_isShip || player->m_isDart) ? 4 : 8;
         if (!held && pressAt < 0 && tick % interval == 0) think(player);
 
         if (pressAt >= 0 && tick >= pressAt) {
@@ -333,15 +366,26 @@ namespace bot {
             releaseAt = tick + holdTime;
             pressAt = -1;
         }
-        if (held) {
-            auto rect = player->getObjectRect();
-            for (auto const& o : nearby) {
-                if ((o.orb || o.padOrPortal) && rect.intersectsRect(o.rect)) usedOrbs.push_back(o.obj);
+        // Marca orbs, pads e portais que o jogador real ja ativou
+        auto rect = player->getObjectRect();
+        for (auto const& o : nearby) {
+            bool activated = (o.orb && held) || o.autoUse;
+            if (activated && rect.intersectsRect(o.rect) &&
+                std::find(usedOrbs.begin(), usedOrbs.end(), o.obj) == usedOrbs.end()) {
+                usedOrbs.push_back(o.obj);
             }
         }
         tick++;
     }
 }
+
+class $modify(PlayerObject) {
+    void update(float delta) {
+        auto pl = PlayLayer::get();
+        if (pl && pl->m_player1 == this) bot::dt = delta;
+        PlayerObject::update(delta);
+    }
+};
 
 class $modify(GJBaseGameLayer) {
     void handleButton(bool down, int button, bool p1) {
@@ -353,7 +397,7 @@ class $modify(GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         if (!isHalfTick && bot::fake && bot::active() &&
             static_cast<GJBaseGameLayer*>(pl) == this && !pl->m_player1->m_isDead) {
-            bot::step(this, pl->m_player1, dt);
+            bot::step(this, pl->m_player1);
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
@@ -379,10 +423,10 @@ class $modify(PlayLayer) {
         bot::objects.clear();
         for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
             auto t = obj->m_objectType;
-            if (obj->m_isNoTouch || (obj->m_isPassable && !bot::isOrb(t) && !bot::isPadOrPortal(t))) continue;
+            if (obj->m_isNoTouch || (obj->m_isPassable && !bot::isOrb(t) && !bot::isAuto(obj))) continue;
             if (t == GameObjectType::Solid || t == GameObjectType::Breakable ||
                 t == GameObjectType::Hazard || t == GameObjectType::AnimatedHazard ||
-                bot::isOrb(t) || bot::isPadOrPortal(t)) {
+                bot::isOrb(t) || bot::isAuto(obj)) {
                 bot::objects.push_back(obj);
             }
         }
@@ -406,6 +450,7 @@ class $modify(PlayLayer) {
             bot::fakeDead = true;
             return;
         }
+        // Modo seguro: run do bot nao salva progresso
         bool old = m_isTestMode;
         if (bot::used) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
