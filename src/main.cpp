@@ -63,9 +63,9 @@ namespace bot {
     // Folga extra contra espinhos (todos os modos menos wave)
     constexpr float EXTRA_MARGIN = 2.5f;
     // Folga MINIMA contra espinhos, mesmo nos trechos apertados (menos wave)
-    constexpr float MIN_SPIKE_GAP = 1.5f;
-    // Olheiro: quantos passos ele anda na frente do jogador (720 = 3 s)
-    constexpr int SCOUT_TICKS = 720;
+    constexpr float MIN_SPIKE_GAP = 2.f;
+    // Olheiro: quantos passos ele anda na frente do jogador (480 = 2 s)
+    constexpr int SCOUT_TICKS = 480;
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
@@ -90,8 +90,9 @@ namespace bot {
         budget = m->getSettingValue<double>("budget");
         safety = m->getSettingValue<double>("safety");
         showRoute = m->getSettingValue<bool>("draw-route");
-        lookahead = std::max(lookahead, SCOUT_TICKS);
-        if (budget <= 0) budget = 5.0;
+        lookahead = std::clamp(lookahead, 240, SCOUT_TICKS);
+        if (budget <= 0) budget = 3.0;
+        budget = std::min(budget, 4.0); // mais que isso trava o celular
     }
 
     bool active() {
@@ -100,7 +101,7 @@ namespace bot {
     }
 
     // Niveis de precisao: sobe sozinho quando o trecho e apertado
-    int grid() { return tier == 0 ? 4 : tier == 1 ? 2 : 1; } // passos entre decisoes
+    int grid() { return tier == 0 ? 2 : 1; } // passos entre decisoes
     float margin() { // nunca negativa: encolher o espinho faz o bot morrer
         float base = tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
         if (fake->m_isDart) return base; // wave continua igual
@@ -257,6 +258,20 @@ namespace bot {
         return true;
     }
 
+    // Gravidade invertida: existe onde pousar (ou pad/orb/portal) acima?
+    bool landingAbove(CCPoint pos) {
+        int first = std::max(0, int((pos.x - 30.f) / CELL));
+        int lastCell = std::min(int((pos.x + 360.f) / CELL), int(cells.size()) - 1);
+        for (int c = first; c <= lastCell; c++) {
+            for (auto const& ob : cells[c]) {
+                if (ob.kind == Kind::Hazard || ob.o->m_isGroupDisabled) continue;
+                float above = ob.y - pos.y;
+                if (above > -15.f && above < 420.f && ob.x + ob.hw > pos.x - 30.f) return true;
+            }
+        }
+        return false;
+    }
+
     // Simula UM passo a partir de um estado salvo. false = morreu
     bool advance(State const& from, bool in, State& to) {
         button(from.held);
@@ -294,6 +309,11 @@ namespace bot {
             if (fake->m_isUpsideDown) fake->m_isOnGround = true;
         }
         if (pos.y > 2790.f) return false;
+        // evita se jogar pro ceu com gravity orb/pad/portal
+        if (!bounded && fake->m_isUpsideDown && !fake->m_isOnGround && fake->m_yVelocity > 0 &&
+            pos.y > 150.f && !landingAbove(pos)) {
+            return false;
+        }
 
         float m = margin();
         int first = std::max(0, int((pos.x - 20.f) / CELL));
@@ -315,7 +335,8 @@ namespace bot {
 
                 switch (ob.kind) {
                     case Kind::Hazard: {
-                        float gap = fake->m_isDart ? m : std::max(m, MIN_SPIKE_GAP);
+                        // so no ultimo nivel a folga cai, para passagens muito apertadas
+                        float gap = fake->m_isDart ? m : tier < 3 ? std::max(m, MIN_SPIKE_GAP) : .5f;
                         CCRect safe(pos.x - h - gap, pos.y - h - gap, (h + gap) * 2, (h + gap) * 2);
                         if (ob.radius > 0) { // serras sao circulos
                             CCPoint center = ob.o->getPosition();
@@ -527,7 +548,7 @@ namespace bot {
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
         auto spent = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
-        double limit = path.size() < 120 ? budget * 4 : budget;
+        double limit = path.size() < 40 ? budget * 2 : budget;
 
         for (int it = 0; int(path.size()) <= lookahead; it++) {
             if (it >= 2 && frameMs + spent() > limit) break;
@@ -582,7 +603,7 @@ namespace bot {
         State tmp;
         int keep = tier;
         tier = 3; // so descarta se for morte de verdade
-        for (size_t i = 0; i + 1 < path.size() && i < 96; i++) {
+        for (size_t i = 0; i + 1 < path.size() && i < 48; i++) {
             if (advance(path[i].s, path[i].input, tmp)) continue;
             path.resize(i + 1);
             path.back().tried = 0;
@@ -645,8 +666,8 @@ namespace bot {
         if (!line) return;
         line->clear();
         if (!showRoute || path.empty()) return;
-        for (size_t i = 4; i < path.size(); i += 4) {
-            line->drawSegment(path[i - 4].s.pos, path[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
+        for (size_t i = 8; i < path.size(); i += 8) {
+            line->drawSegment(path[i - 8].s.pos, path[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
         }
         // vermelho: onde o olheiro morreu; azul: o olheiro
         for (auto const& p : deaths) line->drawDot(p, 2.5f, ccc4f(1.f, 0.1f, 0.1f, 0.8f));
@@ -683,7 +704,7 @@ namespace bot {
         if (path.size() > 1) in = path.front().input;
         else if (tick >= bestStart && tick - bestStart < int(best.size())) in = best[tick - bestStart];
         if (in != held) press(layer, in);
-        if (tick % 8 == 0) drawRoute();
+        if (tick % 16 == 0) drawRoute();
 
         if (path.size() > 1) {
             path.pop_front();
