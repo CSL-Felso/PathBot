@@ -322,6 +322,9 @@ namespace bot {
         }
 
         float m = margin();
+        // Quanto do cubo precisa estar em cima do bloco para contar como chao (quina nao vale)
+        float edge = tier == 0 ? 8.f : tier == 1 ? 5.f : tier == 2 ? 2.f : 0.f;
+        bool support = pos.y - half() <= floorY + .5f, sliver = false;
         // uma celula basta (tem tudo a ate 60 de distancia), com blocos e rampas primeiro
         int c = int(pos.x / CELL);
         if (c >= 0 && c < int(cells.size())) {
@@ -370,6 +373,7 @@ namespace bot {
                     }
                     case Kind::Slope:
                         if (!slope(ob.o, r)) return false;
+                        if (fake->m_isOnGround) support = true;
                         break;
                     case Kind::Solid: {
                         if (fake->m_isDart) {
@@ -388,10 +392,21 @@ namespace bot {
                         CCPoint p = fake->getPosition();
                         float s = fake->m_vehicleSize;
                         if (CCRect(p.x - 4.5f * s, p.y - 4.5f * s, 9.f * s, 9.f * s).intersectsRect(r)) return false;
+                        // apoiado neste bloco: firme ou so na quina de tras?
+                        float feet = fake->m_isUpsideDown ? p.y + h - r.getMinY() : p.y - h - r.getMaxY();
+                        if (std::abs(feet) < 1.5f) {
+                            if (r.getMaxX() - (p.x - h) >= edge) support = true;
+                            else sliver = true;
+                        }
                         break;
                     }
                 }
             }
+        }
+        // so a quina segurando: nao pode pular dali (um erro minimo e ele cai)
+        if (sliver && !support && !fake->m_isShip && !fake->m_isBird && !fake->m_isSwing) {
+            if (in) return false; // no jogo real esse clique dependeria da quina
+            fake->m_isOnGround = false;
         }
         save(fake, to);
         to.held = in;
