@@ -38,7 +38,9 @@ using namespace geode::prelude;
     X(bool, buffered, m_jumpBuffered) X(bool, wasBuffered, m_wasJumpBuffered) \
     X(bool, stateBuffered, m_stateJumpBuffered) X(bool, robotJump, m_wasRobotJump) \
     X(bool, boosted, m_maybeIsBoosted) X(bool, falling, m_maybeIsFalling) \
-    X(bool, accelerating, m_isAccelerating) X(bool, rising, m_isRising)
+    X(bool, accelerating, m_isAccelerating) X(bool, rising, m_isRising) \
+    X(int, hitBottom, m_lastCollisionBottom) X(int, hitTop, m_lastCollisionTop) \
+    X(double, topMin, m_collidedTopMinY) X(double, bottomMax, m_collidedBottomMaxY)
 
 namespace bot {
     struct State {
@@ -52,35 +54,39 @@ namespace bot {
         int usedCount = 0;
         bool held = false, armed = false, dashing = false; // armed: clique ainda ativa orb
     };
-    struct Node { State s; int tried = 0; bool input = false; };
+    struct Node { State s; int tried = 0; bool input = false; bool first = false; };
     enum class Kind { Solid, Hazard, Slope, Orb, Dash, Auto };
     struct Obj { GameObject* o; Kind kind; float x, y, hw, hh, radius; };
 
     constexpr float CELL = 60.f;
-    // CUBO: quantos passos ANTES de encostar no obstaculo ele pula (240 passos = 1 s).
-    // Ainda pulando tarde? aumente (14, 16). Pulando cedo? diminua (10, 8).
+    // CUBO: quantos passos ANTES do obstaculo ele TENTA pular primeiro (240 passos = 1 s)
     constexpr float LEAD_TICKS = 12.f;
     // Folga extra contra espinhos (todos os modos menos wave)
     constexpr float EXTRA_MARGIN = 2.5f;
     // Folga MINIMA contra espinhos, mesmo nos trechos apertados (menos wave)
     constexpr float MIN_SPIKE_GAP = 2.f;
-    // Olheiro: quantos passos ele anda na frente do jogador (480 = 2 s)
-    constexpr int SCOUT_TICKS = 480;
+    // Olheiro: quantos passos ele anda na frente (1920 = 8 s, 4800 = 20 s)
+    constexpr int SCOUT_MIN = 1920, SCOUT_MAX = 4800;
+    // Espera no comeco do level: ate 30 quadros ou 6 s de rota pronta
+    constexpr int WARM_FRAMES = 30, WARM_AHEAD = 1440;
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
+    float endX = 0.f;                    // ultimo objeto do level
 
     std::deque<Node> path;               // path[0] = passo atual
     std::unordered_set<uint64_t> deadStates;
     std::vector<bool> best;              // melhor caminho parcial (reserva)
+    std::vector<int8_t> hint;            // plano anterior desta tentativa (-1 = sem palpite)
     std::deque<CCPoint> deaths;          // onde o olheiro morreu (desenho)
     State last;
 
     bool enabled = false, showRoute = true, injecting = false, held = false;
     bool fakeHeld = false, fakeDead = false, ranBot = false, fresh = true;
-    int lookahead = SCOUT_TICKS, tick = 0, tier = 0, stall = 0, calm = 0, farTick = 0;
+    int lookahead = SCOUT_MIN, tick = 0, tier = 0, tierTick = 0, stall = 0, farTick = 0;
     int bestStart = 0, bestEnd = 0, noProgress = 0, jumpBack = 60;
-    double budget = 5.0, safety = 1.5, frameMs = 0;
+    int warmFrames = 0, replans = 0;
+    double budget = 4.0, safety = 1.5, frameMs = 0;
     float dt = 0.25f, accum = 0.f;
 
     void loadSettings() {
@@ -90,7 +96,7 @@ namespace bot {
         budget = m->getSettingValue<double>("budget");
         safety = m->getSettingValue<double>("safety");
         showRoute = m->getSettingValue<bool>("draw-route");
-        lookahead = std::clamp(lookahead, 240, SCOUT_TICKS);
+        lookahead = std::clamp(lookahead, SCOUT_MIN, SCOUT_MAX);
         if (budget <= 0) budget = 3.0;
         budget = std::min(budget, 4.0); // mais que isso trava o celular
     }
@@ -101,7 +107,7 @@ namespace bot {
     }
 
     // Niveis de precisao: sobe sozinho quando o trecho e apertado
-    int grid() { return tier == 0 ? 2 : 1; } // passos entre decisoes
+    int grid() { return tier == 0 ? 2 : 1; } // passos entre decisoes (menos cubo)
     float margin() { // nunca negativa: encolher o espinho faz o bot morrer
         float base = tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
         if (fake->m_isDart) return base; // wave continua igual
@@ -316,17 +322,13 @@ namespace bot {
         }
 
         float m = margin();
-        int first = std::max(0, int((pos.x - 20.f) / CELL));
-        int lastCell = std::min(int((pos.x + 20.f) / CELL), int(cells.size()) - 1);
-        // passo 0: blocos e rampas (ajustam a posicao); passo 1: espinhos, orbs e portais
-        for (int pass = 0; pass < 2; pass++)
-        for (int c = first; c <= lastCell; c++) {
+        // uma celula basta (tem tudo a ate 60 de distancia), com blocos e rampas primeiro
+        int c = int(pos.x / CELL);
+        if (c >= 0 && c < int(cells.size())) {
             for (auto const& ob : cells[c]) {
-                bool ground = ob.kind == Kind::Solid || ob.kind == Kind::Slope;
-                if (ground != (pass == 0)) continue;
                 pos = fake->getPosition();
                 // descarte rapido antes de pedir o retangulo ao jogo
-                if (std::abs(ob.x - pos.x) > ob.hw + 60.f || std::abs(ob.y - pos.y) > ob.hh + 90.f) continue;
+                if (std::abs(ob.x - pos.x) > ob.hw + 40.f || std::abs(ob.y - pos.y) > ob.hh + 60.f) continue;
                 if (ob.o->m_isGroupDisabled) continue;
                 h = half();
                 CCRect me(pos.x - h, pos.y - h, h * 2, h * 2);
@@ -508,10 +510,36 @@ namespace bot {
         return s.pos.y;
     }
 
+    bool isCube(State const& s) {
+        return !(s.ship || s.bird || s.ball || s.dart || s.robot || s.spider || s.swing);
+    }
+
+    bool orbNear(State const& s) {
+        int c = int(s.pos.x / CELL);
+        if (c < 0 || c >= int(cells.size())) return false;
+        for (auto const& ob : cells[c]) {
+            if (ob.kind != Kind::Orb && ob.kind != Kind::Dash) continue;
+            if (std::abs(ob.x - s.pos.x) < ob.hw + 55.f && std::abs(ob.y - s.pos.y) < ob.hh + 75.f) return true;
+        }
+        return false;
+    }
+
+    // Quantas opcoes testar neste passo. forced = botao quando so ha uma
+    int choices(State const& s, int t, bool& forced) {
+        if (isCube(s)) {
+            // no chao decide em TODO passo (frame perfect). No ar e sem orb perto,
+            // clicar nao muda nada: nao gasta tempo testando
+            bool airborne = !s.ground && !s.dashing && std::abs(s.yv) > 1.0;
+            forced = false;
+            return airborne && !orbNear(s) ? 1 : 2;
+        }
+        forced = s.held;
+        return t % grid() == 0 ? 2 : 1;
+    }
+
     // Qual botao testar PRIMEIRO (o outro so e testado se este morrer)
-    bool preference(State const& s, int options) {
+    bool preference(State const& s) {
         if (s.dart) return s.held; // wave: igual antes
-        if (options == 1) return s.held;
         if (s.ship || s.bird || s.swing) {
             float predicted = s.pos.y + float(s.yv) * 4.f;
             float target = gapCenter(s);
@@ -543,17 +571,29 @@ namespace bot {
         for (size_t i = 0; i + 1 < path.size(); i++) best.push_back(path[i].input);
     }
 
-    // O OLHEIRO: anda na frente do jogador ate SCOUT_TICKS; continua no proximo passo
-    void search() {
+    // Guarda o plano atual: se precisar refazer, ele e testado primeiro
+    void stash() {
+        if (path.size() < 2) return;
+        size_t end = size_t(tick) + path.size() - 1;
+        if (hint.size() < end) hint.resize(end, int8_t(-1));
+        for (size_t i = 0; i + 1 < path.size(); i++) hint[tick + i] = path[i].input;
+    }
+
+    bool done() { return endX > 0.f && !path.empty() && path.back().s.pos.x > endX + 300.f; }
+
+    // O OLHEIRO: anda na frente do jogador; continua no proximo passo
+    void search(double fixedLimit = 0) {
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
         auto spent = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
-        double limit = path.size() < 40 ? budget * 2 : budget;
+        // poupa FPS: quanto mais adiantado o olheiro, menos tempo ele gasta
+        double limit = fixedLimit > 0 ? fixedLimit
+            : path.size() < 240 ? budget * 2 : path.size() < 960 ? budget : budget * .35;
 
-        for (int it = 0; int(path.size()) <= lookahead; it++) {
+        for (int it = 0; int(path.size()) <= lookahead && !done(); it++) {
             if (it >= 2 && frameMs + spent() > limit) break;
             // corredor sem saida: volta um pedaco grande e tenta outra rota
-            if (++noProgress > 1500 && path.size() > size_t(jumpBack) + 1) {
+            if (noProgress > 4000 && path.size() > size_t(jumpBack) + 1) {
                 remember();
                 path.resize(path.size() - jumpBack);
                 jumpBack = jumpBack >= 480 ? 60 : jumpBack * 2;
@@ -562,8 +602,9 @@ namespace bot {
             }
             Node& n = path.back();
             int t = tick + int(path.size()) - 1;
-            int options = t % grid() == 0 ? 2 : 1;
-            bool stuck = tier < 3 && stall > 6000;
+            bool forced = false;
+            int options = choices(n.s, t, forced);
+            bool stuck = tier < 3 && stall > 12000;
 
             if (n.tried >= options || stuck) {
                 if (path.size() > 1 && !stuck) { // volta um passo
@@ -574,16 +615,24 @@ namespace bot {
                 }
                 if (tier == 3) break;
                 tier++; // mais precisao e menos folga
-                path.resize(1);
-                path[0].tried = 0;
+                tierTick = farTick;
+                // refaz so o trecho perto do problema; o comeco do plano continua
+                path.resize(path.size() > 720 ? path.size() - 720 : 1);
+                for (auto& node : path) { node.tried = 1; node.first = node.input; }
+                path.back().tried = 0;
                 deadStates.clear();
-                stall = calm = 0;
+                stall = 0;
                 continue;
             }
-            bool preferred = preference(n.s, options);
-            bool in = n.tried++ == 0 ? preferred : !preferred;
+            if (n.tried == 0) {
+                if (options == 1) n.first = forced;
+                else if (t < int(hint.size()) && hint[t] >= 0) n.first = hint[t] != 0;
+                else n.first = preference(n.s);
+            }
+            bool in = n.tried++ == 0 ? n.first : !n.first;
             n.input = in;
             stall++;
+            noProgress++;
             State next;
             if (!advance(n.s, in, next)) {
                 deaths.push_back(fake->getPosition());
@@ -592,7 +641,15 @@ namespace bot {
             }
             if (deadStates.count(key(next, t + 1))) continue;
             path.push_back({next});
-            if (t + 1 > farTick) { farTick = t + 1; stall = noProgress = 0; jumpBack = 60; }
+            if (t + 1 > farTick) {
+                farTick = t + 1;
+                stall = noProgress = 0;
+                jumpBack = 60;
+                if (tier > 0 && farTick > tierTick + 240) { // passou do aperto
+                    tier = 0;
+                    deadStates.clear();
+                }
+            }
         }
         if (deadStates.size() > 300000) deadStates.clear();
         frameMs += spent();
@@ -605,6 +662,7 @@ namespace bot {
         tier = 3; // so descarta se for morte de verdade
         for (size_t i = 0; i + 1 < path.size() && i < 48; i++) {
             if (advance(path[i].s, path[i].input, tmp)) continue;
+            stash();
             path.resize(i + 1);
             path.back().tried = 0;
             deadStates.clear();
@@ -632,6 +690,8 @@ namespace bot {
 
     // Recomeca o plano a partir do jogador real
     void replan(PlayerObject* real) {
+        stash();
+        if (!fresh) replans++;
         State s = last;
         bool changed = !fresh && formChanged(real, s);
         fake->copyAttributes(real);
@@ -666,7 +726,9 @@ namespace bot {
         if (!line) return;
         line->clear();
         if (!showRoute || path.empty()) return;
-        for (size_t i = 8; i < path.size(); i += 8) {
+        // desenha so os proximos 3 s (desenhar tudo derruba o FPS)
+        size_t n = std::min(path.size(), size_t(720));
+        for (size_t i = 8; i < n; i += 8) {
             line->drawSegment(path[i - 8].s.pos, path[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
         }
         // vermelho: onde o olheiro morreu; azul: o olheiro
@@ -674,17 +736,30 @@ namespace bot {
         line->drawDot(path.back().s.pos, 7.f, ccc4f(0.1f, 0.6f, 1.f, 0.9f));
     }
 
-    void reset() {
+    void reset() { // nada passa de uma tentativa para a outra (sem macro)
         path.clear();
         deadStates.clear();
         best.clear();
+        hint.clear();
         deaths.clear();
         last = State{};
-        tick = tier = stall = calm = farTick = bestStart = bestEnd = noProgress = 0;
+        tick = tier = tierTick = stall = farTick = bestStart = bestEnd = noProgress = 0;
+        warmFrames = replans = 0;
         jumpBack = 60;
         held = false;
         fresh = true;
         if (line) line->clear();
+    }
+
+    // Comeco do level: segura o jogo um instante para o olheiro sair na frente
+    bool warming(PlayerObject* real) {
+        if (tick > 0 || endX <= 0.f || warmFrames >= WARM_FRAMES) return false;
+        warmFrames++;
+        if (path.empty()) replan(real);
+        search(12.0);
+        if (int(path.size()) < WARM_AHEAD && !done()) return true;
+        warmFrames = WARM_FRAMES;
+        return false;
     }
 
     void step(GJBaseGameLayer* layer, PlayerObject* real) {
@@ -693,11 +768,7 @@ namespace bot {
         accum = 0.f;
 
         if (path.empty() || diverged(real, path.front().s)) replan(real);
-        if (tier > 0 && ++calm > 240) {
-            tier = calm = stall = 0;
-            deadStates.clear();
-        }
-        if (tick % 16 == 0) validate();
+        if (tick % 32 == 0) validate();
         search();
 
         bool in = held;
@@ -742,6 +813,25 @@ namespace bot {
         if (b >= int(cells.size())) cells.resize(b + 1);
         for (int i = a; i <= b; i++) cells[i].push_back(ob);
     }
+
+    void build(CCArray* objects) {
+        cells.clear();
+        endX = 0.f;
+        for (auto obj : CCArrayExt<GameObject*>(objects)) {
+            endX = std::max(endX, float(obj->getPositionX()));
+            addObject(obj);
+        }
+        for (auto& cell : cells) // blocos e rampas primeiro (eles ajustam a posicao)
+            std::stable_partition(cell.begin(), cell.end(), [](Obj const& a) {
+                return a.kind == Kind::Solid || a.kind == Kind::Slope;
+            });
+    }
+
+    // Aparece no log do Geode: ajuda a descobrir por que morreu
+    void reportDeath(PlayerObject* p) {
+        log::info("bot morreu: x={:.0f} y={:.0f} passo={} correcoes={}",
+            float(p->getPositionX()), float(p->getPositionY()), tick, replans);
+    }
 }
 
 class $modify(PlayerObject) {
@@ -755,6 +845,9 @@ class $modify(PlayerObject) {
 class $modify(GJBaseGameLayer) {
     void update(float delta) {
         bot::frameMs = 0; // orcamento de tempo e por quadro
+        auto pl = PlayLayer::get();
+        if (bot::fake && bot::active() && static_cast<GJBaseGameLayer*>(pl) == this &&
+            bot::warming(pl->m_player1)) return;
         GJBaseGameLayer::update(delta);
     }
 
@@ -778,6 +871,7 @@ class $modify(PlayLayer) {
         bot::fake = nullptr;
         bot::line = nullptr;
         bot::cells.clear();
+        bot::endX = 0.f;
         bot::ranBot = false;
         bot::loadSettings();
         if (!PlayLayer::init(level, a, b)) return false;
@@ -793,8 +887,7 @@ class $modify(PlayLayer) {
 
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
-        bot::cells.clear();
-        for (auto obj : CCArrayExt<GameObject*>(m_objects)) bot::addObject(obj);
+        bot::build(m_objects);
     }
 
     void resetLevel() {
@@ -810,10 +903,12 @@ class $modify(PlayLayer) {
             return;
         }
         // Modo seguro: run do bot nao salva progresso
+        bool wasDead = player->m_isDead;
         bool old = m_isTestMode;
         if (bot::ranBot) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = old;
+        if (bot::ranBot && !wasDead && player->m_isDead) bot::reportDeath(player);
     }
 
     void levelComplete() {
@@ -827,6 +922,7 @@ class $modify(PlayLayer) {
         bot::fake = nullptr;
         bot::line = nullptr;
         bot::cells.clear();
+        bot::endX = 0.f;
         bot::reset();
         PlayLayer::onQuit();
     }
