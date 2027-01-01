@@ -18,7 +18,7 @@
 using namespace geode::prelude;
 
 // Busca em profundidade com retrocesso: decide SEGURAR ou SOLTAR a cada passo.
-// Sem macro e sem aprender com mortes. O plano e reaproveitado entre os passos.
+// Sem macro e sem aprender com mortes. O jogador sempre segue a rota mais longa ja testada.
 // Limites: dual, teleporte, orbs spider/custom e triggers de movimento nao sao previstos.
 
 // Campos de fisica salvos/restaurados. Campo que nao existir no seu SDK e ignorado.
@@ -29,7 +29,7 @@ using namespace geode::prelude;
     X(double, landTime, m_lastLandTime) \
     X(float, gravityMod, m_gravityMod) X(float, speed, m_playerSpeed) X(float, size, m_vehicleSize) \
     X(CCPoint, mpos, m_position) X(CCPoint, lastPos, m_lastPosition) \
-    X(CCPoint, groundPos, m_lastGroundedPos) \
+    X(CCPoint, prevPos, m_lastPlayerPos) X(CCPoint, groundPos, m_lastGroundedPos) \
     X(bool, ship, m_isShip) X(bool, bird, m_isBird) X(bool, ball, m_isBall) X(bool, dart, m_isDart) \
     X(bool, robot, m_isRobot) X(bool, spider, m_isSpider) X(bool, swing, m_isSwing) \
     X(bool, upside, m_isUpsideDown) X(bool, ground, m_isOnGround) X(bool, onSlope, m_isOnSlope) \
@@ -40,7 +40,15 @@ using namespace geode::prelude;
     X(bool, boosted, m_maybeIsBoosted) X(bool, falling, m_maybeIsFalling) \
     X(bool, accelerating, m_isAccelerating) X(bool, rising, m_isRising) \
     X(int, hitBottom, m_lastCollisionBottom) X(int, hitTop, m_lastCollisionTop) \
-    X(double, topMin, m_collidedTopMinY) X(double, bottomMax, m_collidedBottomMaxY)
+    X(double, topMin, m_collidedTopMinY) X(double, bottomMax, m_collidedBottomMaxY) \
+    X(double, snapDist, m_snapDistance) X(double, slopeYv, m_yVelocityBeforeSlope) \
+    X(float, slopeVel, m_slopeVelocity) X(int, groundState, m_stateOnGround) \
+    X(int, prevBottom, m_prevCollisionBottom) X(int, prevTop, m_prevCollisionTop) \
+    X(bool, ringState, m_stateRingJump) X(bool, ringUsed, m_ringJumpedSincePress) \
+    X(bool, padTouched, m_touchedPad) X(bool, sliding, m_isSliding) X(bool, wasSlope, m_wasOnSlope) \
+    X(GameObject*, snapped, m_objectSnappedTo) X(GameObject*, groundObj, m_lastGroundObject) \
+    X(GameObject*, preGroundObj, m_preLastGroundObject) X(GameObject*, slopeObj, m_currentSlope) \
+    X(GameObject*, collided, m_collidedObject)
 
 namespace bot {
     struct State {
@@ -52,7 +60,8 @@ namespace bot {
         float dx = 1.3f; // quanto o jogador anda em X por passo
         std::array<GameObject*, 8> used{}; // orbs/pads/portais ja ativados
         int usedCount = 0;
-        bool held = false, armed = false, dashing = false; // armed: clique ainda ativa orb
+        // armed: clique ainda ativa orb; onEdge: apoiado so na quina
+        bool held = false, armed = false, dashing = false, onEdge = false;
     };
     struct Node { State s; int tried = 0; bool input = false; bool first = false; };
     enum class Kind { Solid, Hazard, Slope, Orb, Dash, Auto };
@@ -69,25 +78,30 @@ namespace bot {
     constexpr int SCOUT_MIN = 1920, SCOUT_MAX = 4800;
     // Espera no comeco do level: ate 30 quadros ou 6 s de rota pronta
     constexpr int WARM_FRAMES = 30, WARM_AHEAD = 1440;
+    // Tentativas sem avancar antes de aceitar menos folga
+    constexpr int STALL = 30000, STALL_WAVE = 12000;
+
     PlayerObject* fake = nullptr;
     CCDrawNode* line = nullptr;
+    CCLabelBMFont* info = nullptr;
     std::vector<std::vector<Obj>> cells; // objetos separados por faixa de X
     float endX = 0.f;                    // ultimo objeto do level
 
-    std::deque<Node> path;               // path[0] = passo atual
+    std::deque<Node> path;  // busca em andamento. path[0] = passo atual
+    std::deque<Node> plan;  // rota mais longa ja testada: e ela que o jogador segue
+    size_t same = 0;        // quantos nos do comeco de plan sao iguais aos de path
     std::unordered_set<uint64_t> deadStates;
-    std::vector<bool> best;              // melhor caminho parcial (reserva)
-    std::vector<int8_t> hint;            // plano anterior desta tentativa (-1 = sem palpite)
-    std::deque<CCPoint> deaths;          // onde o olheiro morreu (desenho)
+    std::deque<bool> hint;       // rota anterior, testada primeiro depois de uma correcao
+    std::deque<CCPoint> deaths;  // onde o olheiro morreu (desenho)
     State last;
 
     bool enabled = false, showRoute = true, injecting = false, held = false;
     bool fakeHeld = false, fakeDead = false, ranBot = false, fresh = true;
     int lookahead = SCOUT_MIN, tick = 0, tier = 0, tierTick = 0, stall = 0, farTick = 0;
-    int bestStart = 0, bestEnd = 0, noProgress = 0, jumpBack = 60;
-    int warmFrames = 0, replans = 0;
+    int noProgress = 0, jumpBack = 60, warmFrames = 0, replans = 0;
     double budget = 4.0, safety = 1.5, frameMs = 0;
     float dt = 0.25f, accum = 0.f;
+    float deathAt = -1.f, deathRoute = -1.f; // ultima morte (em %)
 
     void loadSettings() {
         auto m = Mod::get();
@@ -107,12 +121,22 @@ namespace bot {
     }
 
     // Niveis de precisao: sobe sozinho quando o trecho e apertado
-    int grid() { return tier == 0 ? 2 : 1; } // passos entre decisoes (menos cubo)
     float margin() { // nunca negativa: encolher o espinho faz o bot morrer
         float base = tier == 0 ? float(safety) : tier == 1 ? float(safety) * .5f : tier == 2 ? .25f : 0.f;
         if (fake->m_isDart) return base; // wave continua igual
         if (tier >= 2) return std::max(base, .5f); // os outros nunca encostam
         return base + (tier == 0 ? EXTRA_MARGIN : 1.f);
+    }
+
+    bool isFlying(State const& s) { return s.ship || s.bird || s.dart || s.swing; }
+    // cubo, bola e aranha: so o instante do clique importa
+    bool clickMode(State const& s) { return !isFlying(s) && !s.robot; }
+    // nave, UFO e swing mudam de direcao devagar
+    bool smooth(State const& s) { return s.ship || s.bird || s.swing; }
+    // passos entre decisoes: comeca largo (arvore pequena) e afina se precisar
+    int grid(State const& s) {
+        if (smooth(s)) return tier == 0 ? 8 : tier == 1 ? 4 : tier == 2 ? 2 : 1;
+        return tier == 0 ? 2 : 1; // wave e robo
     }
 
     bool isOrb(GameObjectType t) {
@@ -286,6 +310,11 @@ namespace bot {
         to = from;
         if (in != from.held) { button(in); to.armed = in; }
         fake->update(dt);
+        // o clique que virou pulo no chao ja foi gasto: segurando, ele nao ativa orb
+        if (in && from.ground && !isFlying(from) && std::abs(fake->m_yVelocity - from.yv) > 2.0) {
+            if (from.onEdge && tier < 2) return false; // nao depende da quina
+            to.armed = false;
+        }
         fake->m_isOnGround = false;
 
         CCPoint pos = fake->getPosition();
@@ -322,7 +351,7 @@ namespace bot {
         }
 
         float m = margin();
-        // Quanto do cubo precisa estar em cima do bloco para contar como chao (quina nao vale)
+        // Quanto do cubo precisa estar em cima do bloco para contar como apoio firme
         float edge = tier == 0 ? 8.f : tier == 1 ? 5.f : tier == 2 ? 2.f : 0.f;
         bool support = pos.y - half() <= floorY + .5f, sliver = false;
         // uma celula basta (tem tudo a ate 60 de distancia), com blocos e rampas primeiro
@@ -380,18 +409,15 @@ namespace bot {
                             if (wide.intersectsRect(r)) return false;
                             break;
                         }
-                        // parede na frente mata. Compara com o X ANTERIOR, senao em
-                        // velocidade alta o bot "entrava" na parede sem perceber
-                        bool flying = fake->m_isShip || fake->m_isBird || fake->m_isSwing;
-                        float step = (flying ? 4.f : 9.f) * fake->m_vehicleSize;
-                        if (r.getMinX() >= from.pos.x + h - 1.f && wide.intersectsRect(r) &&
-                            pos.y - h + step < r.getMaxY() && pos.y + h - step > r.getMinY()) return false;
                         if (!me.intersectsRect(r)) break;
+                        // o proprio jogo decide: sobe no bloco, bate a cabeca ou morre.
+                        // Encostar a caixa de fora na lateral NAO mata.
                         fake->collidedWithObject(dt, ob.o, r, false);
                         if (fakeDead) return false;
                         CCPoint p = fake->getPosition();
-                        float s = fake->m_vehicleSize;
-                        if (CCRect(p.x - 4.5f * s, p.y - 4.5f * s, 9.f * s, 9.f * s).intersectsRect(r)) return false;
+                        // caixa de dentro (a que mata), com uma folguinha no nivel 0
+                        float core = 4.5f * fake->m_vehicleSize + (tier == 0 ? .5f : 0.f);
+                        if (CCRect(p.x - core, p.y - core, core * 2, core * 2).intersectsRect(r)) return false;
                         // apoiado neste bloco: firme ou so na quina de tras?
                         float feet = fake->m_isUpsideDown ? p.y + h - r.getMinY() : p.y - h - r.getMaxY();
                         if (std::abs(feet) < 1.5f) {
@@ -403,30 +429,31 @@ namespace bot {
                 }
             }
         }
-        // so a quina segurando: nao pode pular dali (um erro minimo e ele cai)
-        if (sliver && !support && !fake->m_isShip && !fake->m_isBird && !fake->m_isSwing) {
-            if (in) return false; // no jogo real esse clique dependeria da quina
-            fake->m_isOnGround = false;
-        }
         save(fake, to);
         to.held = in;
         if (!in) to.armed = false;
+        to.onEdge = sliver && !support;
         return true;
     }
 
     // Estados que ja se provaram sem saida nao sao testados de novo
     uint64_t key(State const& s, int t) {
-        double q = tier < 2 ? 2.0 : 10.0;
+        // voo suave: agrupa estados quase iguais, senao a busca nunca termina
+        double qy = smooth(s) ? (tier < 2 ? .25 : 1.0) : (tier < 2 ? 2.0 : 10.0);
+        double qv = smooth(s) ? (tier < 2 ? 2.0 : 10.0) : qy * 5;
         uint64_t h = 1469598103934665603ULL;
         auto mix = [&](long long v) { h = (h ^ static_cast<uint64_t>(v)) * 1099511628211ULL; };
         mix(t);
-        mix(std::llround(s.pos.y * q));
-        mix(std::llround(s.yv * q * 5));
+        mix(std::llround(s.pos.x * 2));
+        mix(std::llround(s.pos.y * qy));
+        mix(std::llround(s.yv * qv));
         mix(s.held | s.armed << 1 | s.upside << 2 | s.ground << 3 | s.ship << 4 | s.bird << 5 |
             s.ball << 6 | s.dart << 7 | s.robot << 8 | s.spider << 9 | s.swing << 10 |
-            s.dashing << 11 | s.buffered << 12 | s.boosted << 13 | s.accelerating << 14);
+            s.dashing << 11 | s.buffered << 12 | s.boosted << 13 | s.accelerating << 14 |
+            s.onEdge << 15);
         mix(std::llround(s.size * 10));
         mix(std::llround(s.speed * 10));
+        mix(std::llround(s.floorY));
         mix(s.usedCount);
         if (s.robot) mix(std::llround(s.accel * 100)); // tempo de pulo do robo
         return h;
@@ -525,10 +552,6 @@ namespace bot {
         return s.pos.y;
     }
 
-    bool isCube(State const& s) {
-        return !(s.ship || s.bird || s.ball || s.dart || s.robot || s.spider || s.swing);
-    }
-
     bool orbNear(State const& s) {
         int c = int(s.pos.x / CELL);
         if (c < 0 || c >= int(cells.size())) return false;
@@ -541,7 +564,7 @@ namespace bot {
 
     // Quantas opcoes testar neste passo. forced = botao quando so ha uma
     int choices(State const& s, int t, bool& forced) {
-        if (isCube(s)) {
+        if (clickMode(s)) {
             // no chao decide em TODO passo (frame perfect). No ar e sem orb perto,
             // clicar nao muda nada: nao gasta tempo testando
             bool airborne = !s.ground && !s.dashing && std::abs(s.yv) > 1.0;
@@ -549,7 +572,7 @@ namespace bot {
             return airborne && !orbNear(s) ? 1 : 2;
         }
         forced = s.held;
-        return t % grid() == 0 ? 2 : 1;
+        return t % grid(s) == 0 ? 2 : 1;
     }
 
     // Qual botao testar PRIMEIRO (o outro so e testado se este morrer)
@@ -577,24 +600,23 @@ namespace bot {
         return false;
     }
 
+    // Guarda a rota mais longa ja encontrada (copia so o que mudou)
     void remember() {
-        int end = tick + int(path.size());
-        if (end <= bestEnd) return;
-        bestStart = tick;
-        bestEnd = end;
-        best.clear();
-        for (size_t i = 0; i + 1 < path.size(); i++) best.push_back(path[i].input);
+        if (path.size() <= plan.size()) return;
+        plan.erase(plan.begin() + same, plan.end());
+        plan.insert(plan.end(), path.begin() + same, path.end());
+        same = path.size();
     }
 
-    // Guarda o plano atual: se precisar refazer, ele e testado primeiro
-    void stash() {
-        if (path.size() < 2) return;
-        size_t end = size_t(tick) + path.size() - 1;
-        if (hint.size() < end) hint.resize(end, int8_t(-1));
-        for (size_t i = 0; i + 1 < path.size(); i++) hint[tick + i] = path[i].input;
+    // A busca volta a partir da rota escolhida
+    void resume() {
+        path = plan;
+        for (auto& node : path) { node.tried = 1; node.first = node.input; }
+        if (!path.empty()) path.back().tried = 0;
+        same = path.size();
     }
 
-    bool done() { return endX > 0.f && !path.empty() && path.back().s.pos.x > endX + 300.f; }
+    bool done() { return endX > 0.f && !plan.empty() && plan.back().s.pos.x > endX + 300.f; }
 
     // O OLHEIRO: anda na frente do jogador; continua no proximo passo
     void search(double fixedLimit = 0) {
@@ -603,14 +625,16 @@ namespace bot {
         auto spent = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
         // poupa FPS: quanto mais adiantado o olheiro, menos tempo ele gasta
         double limit = fixedLimit > 0 ? fixedLimit
-            : path.size() < 240 ? budget * 2 : path.size() < 960 ? budget : budget * .35;
+            : plan.size() < 240 ? budget * 2 : plan.size() < 960 ? budget : budget * .35;
 
-        for (int it = 0; int(path.size()) <= lookahead && !done(); it++) {
+        for (int it = 0; !path.empty() && int(path.size()) <= lookahead && !done(); it++) {
             if (it >= 2 && frameMs + spent() > limit) break;
-            // corredor sem saida: volta um pedaco grande e tenta outra rota
-            if (noProgress > 4000 && path.size() > size_t(jumpBack) + 1) {
-                remember();
+            bool wave = path.back().s.dart;
+            // so na wave: presa num corredor, volta um pedaco grande e tenta outra rota.
+            // Os outros modos testam todas as opcoes, sem pular nenhuma
+            if (wave && noProgress > 4000 && path.size() > size_t(jumpBack) + 1) {
                 path.resize(path.size() - jumpBack);
+                same = std::min(same, path.size());
                 jumpBack = jumpBack >= 480 ? 60 : jumpBack * 2;
                 noProgress = 0;
                 continue;
@@ -619,20 +643,21 @@ namespace bot {
             int t = tick + int(path.size()) - 1;
             bool forced = false;
             int options = choices(n.s, t, forced);
-            bool stuck = tier < 3 && stall > 12000;
+            bool stuck = tier < 3 && stall > (wave ? STALL_WAVE : STALL);
 
             if (n.tried >= options || stuck) {
                 if (path.size() > 1 && !stuck) { // volta um passo
-                    remember();
                     deadStates.insert(key(n.s, t));
                     path.pop_back();
+                    same = std::min(same, path.size());
                     continue;
                 }
                 if (tier == 3) break;
                 tier++; // mais precisao e menos folga
                 tierTick = farTick;
-                // refaz so o trecho perto do problema; o comeco do plano continua
+                // refaz so o trecho perto do problema; o comeco continua
                 path.resize(path.size() > 720 ? path.size() - 720 : 1);
+                same = std::min(same, path.size());
                 for (auto& node : path) { node.tried = 1; node.first = node.input; }
                 path.back().tried = 0;
                 deadStates.clear();
@@ -640,12 +665,16 @@ namespace bot {
                 continue;
             }
             if (n.tried == 0) {
+                size_t i = path.size() - 1;
                 if (options == 1) n.first = forced;
-                else if (t < int(hint.size()) && hint[t] >= 0) n.first = hint[t] != 0;
+                else if (i < hint.size()) n.first = hint[i];
                 else n.first = preference(n.s);
             }
             bool in = n.tried++ == 0 ? n.first : !n.first;
-            n.input = in;
+            if (n.input != in) {
+                n.input = in;
+                same = std::min(same, path.size() - 1);
+            }
             stall++;
             noProgress++;
             State next;
@@ -656,6 +685,7 @@ namespace bot {
             }
             if (deadStates.count(key(next, t + 1))) continue;
             path.push_back({next});
+            remember();
             if (t + 1 > farTick) {
                 farTick = t + 1;
                 stall = noProgress = 0;
@@ -670,18 +700,16 @@ namespace bot {
         frameMs += spent();
     }
 
-    // Confere o plano ate perto do fim (pega objetos que se moveram ou sumiram)
+    // Confere a rota ate perto do fim (pega objetos que se moveram ou sumiram)
     void validate() {
         State tmp;
         int keep = tier;
         tier = 3; // so descarta se for morte de verdade
-        for (size_t i = 0; i + 1 < path.size() && i < 48; i++) {
-            if (advance(path[i].s, path[i].input, tmp)) continue;
-            stash();
-            path.resize(i + 1);
-            path.back().tried = 0;
+        for (size_t i = 0; i + 1 < plan.size() && i < 48; i++) {
+            if (advance(plan[i].s, plan[i].input, tmp)) continue;
+            plan.resize(i + 1);
+            resume();
             deadStates.clear();
-            bestEnd = 0;
             farTick = tick + int(i);
             stall = noProgress = 0;
             break;
@@ -703,9 +731,12 @@ namespace bot {
             std::abs(r->m_yVelocity - s.yv) > 1.0 || formChanged(r, s);
     }
 
-    // Recomeca o plano a partir do jogador real
+    // Recomeca a busca a partir do jogador real
     void replan(PlayerObject* real) {
-        stash();
+        for (size_t i = 0; i + 1 < plan.size(); i++) {
+            if (i < hint.size()) hint[i] = plan[i].input;
+            else hint.push_back(plan[i].input);
+        }
         if (!fresh) replans++;
         State s = last;
         bool changed = !fresh && formChanged(real, s);
@@ -716,18 +747,40 @@ namespace bot {
         s.held = held;
         s.armed = s.armed && held;
         s.dashing = real->m_isDashing;
+        s.onEdge = false;
         if (changed) { // a previsao errou um portal: deixa ele ser ativado de novo
             s.used.fill(nullptr);
             s.usedCount = 0;
         }
         if (fresh || changed) setBounds(s, s.pos.y, s.ball, s.spider);
         fresh = false;
-        path.assign(1, Node{s});
+        plan.assign(1, Node{s});
+        path = plan;
+        same = 1;
         deadStates.clear();
-        bestEnd = 0;
+        tier = tierTick = 0;
         farTick = tick;
         stall = noProgress = 0;
         jumpBack = 60;
+    }
+
+    // O jogador andou um passo: a rota e a busca andam junto
+    void advanceRoot() {
+        if (!hint.empty()) hint.pop_front();
+        if (plan.size() < 2) {
+            last = plan.front().s;
+            plan.clear();
+            path.clear();
+            same = 0;
+            return;
+        }
+        bool agrees = path.size() > 1 && path.front().input == plan.front().input;
+        plan.pop_front();
+        last = plan.front().s;
+        if (agrees) {
+            path.pop_front();
+            if (same > 0) same--;
+        } else resume();
     }
 
     void press(GJBaseGameLayer* layer, bool down) {
@@ -737,30 +790,43 @@ namespace bot {
         held = down;
     }
 
+    float percent(float x) { return endX > 0.f ? std::clamp(x / endX * 100.f, 0.f, 100.f) : 0.f; }
+
     void drawRoute() {
-        if (!line) return;
-        line->clear();
-        if (!showRoute || path.empty()) return;
-        // desenha so os proximos 3 s (desenhar tudo derruba o FPS)
-        size_t n = std::min(path.size(), size_t(720));
-        for (size_t i = 8; i < n; i += 8) {
-            line->drawSegment(path[i - 8].s.pos, path[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
+        if (line) line->clear();
+        if (!showRoute || plan.empty()) {
+            if (info) info->setString("");
+            return;
         }
-        // vermelho: onde o olheiro morreu; azul: o olheiro
+        if (info) {
+            auto text = fmt::format("rota ~{:.1f}% | correcoes {}", percent(plan.back().s.pos.x), replans);
+            if (deathAt >= 0.f)
+                text += fmt::format(" | morreu ~{:.1f}% (rota ~{:.1f}%)", deathAt, deathRoute);
+            info->setString(text.c_str());
+        }
+        if (!line) return;
+        // desenha so os proximos 3 s (desenhar tudo derruba o FPS)
+        size_t n = std::min(plan.size(), size_t(720));
+        for (size_t i = 8; i < n; i += 8) {
+            line->drawSegment(plan[i - 8].s.pos, plan[i].s.pos, 0.7f, ccc4f(0.f, 1.f, 0.4f, 0.9f));
+        }
+        // vermelho: onde o olheiro morreu; azul: ate onde a rota chega
         for (auto const& p : deaths) line->drawDot(p, 2.5f, ccc4f(1.f, 0.1f, 0.1f, 0.8f));
-        line->drawDot(path.back().s.pos, 7.f, ccc4f(0.1f, 0.6f, 1.f, 0.9f));
+        line->drawDot(plan.back().s.pos, 7.f, ccc4f(0.1f, 0.6f, 1.f, 0.9f));
     }
 
     void reset() { // nada passa de uma tentativa para a outra (sem macro)
         path.clear();
-        deadStates.clear();
-        best.clear();
+        plan.clear();
         hint.clear();
+        deadStates.clear();
         deaths.clear();
+        same = 0;
         last = State{};
-        tick = tier = tierTick = stall = farTick = bestStart = bestEnd = noProgress = 0;
+        tick = tier = tierTick = stall = farTick = noProgress = 0;
         warmFrames = replans = 0;
         jumpBack = 60;
+        accum = 0.f;
         held = false;
         fresh = true;
         if (line) line->clear();
@@ -770,9 +836,9 @@ namespace bot {
     bool warming(PlayerObject* real) {
         if (tick > 0 || endX <= 0.f || warmFrames >= WARM_FRAMES) return false;
         warmFrames++;
-        if (path.empty()) replan(real);
+        if (plan.empty()) replan(real);
         search(12.0);
-        if (int(path.size()) < WARM_AHEAD && !done()) return true;
+        if (int(plan.size()) < WARM_AHEAD && !done()) return true;
         warmFrames = WARM_FRAMES;
         return false;
     }
@@ -782,23 +848,19 @@ namespace bot {
         if (accum > 0.f && accum < 1.f) dt = accum;
         accum = 0.f;
 
-        if (path.empty() || diverged(real, path.front().s)) replan(real);
+        if (plan.empty() || diverged(real, plan.front().s)) replan(real);
         if (tick % 32 == 0) validate();
         search();
+        // a busca ja provou que o botao atual da rota leva a morte: usa a outra opcao
+        if (path.size() > 1 && path.front().tried > 1 && path.front().input != plan.front().input) {
+            plan = path;
+            same = plan.size();
+        }
 
-        bool in = held;
-        if (path.size() > 1) in = path.front().input;
-        else if (tick >= bestStart && tick - bestStart < int(best.size())) in = best[tick - bestStart];
+        bool in = plan.size() > 1 ? plan.front().input : held;
         if (in != held) press(layer, in);
         if (tick % 16 == 0) drawRoute();
-
-        if (path.size() > 1) {
-            path.pop_front();
-            last = path.front().s;
-        } else {
-            last = path.front().s;
-            path.clear();
-        }
+        advanceRoot();
         tick++;
     }
 
@@ -842,10 +904,14 @@ namespace bot {
             });
     }
 
-    // Aparece no log do Geode: ajuda a descobrir por que morreu
+    // Fica na tela e no log: rota perto da morte = a busca nao achou saida;
+    // rota bem maior que a morte = o jogo fez diferente da simulacao
     void reportDeath(PlayerObject* p) {
-        log::info("bot morreu: x={:.0f} y={:.0f} passo={} correcoes={}",
-            float(p->getPositionX()), float(p->getPositionY()), tick, replans);
+        deathAt = percent(p->getPositionX());
+        deathRoute = plan.empty() ? deathAt : percent(plan.back().s.pos.x);
+        log::info("bot morreu: x={:.0f} y={:.0f} (~{:.1f}%) rota ate ~{:.1f}% passo={} correcoes={}",
+            float(p->getPositionX()), float(p->getPositionY()), deathAt, deathRoute, tick, replans);
+        drawRoute();
     }
 }
 
@@ -854,6 +920,12 @@ class $modify(PlayerObject) {
         auto pl = PlayLayer::get();
         if (pl && pl->m_player1 == this) bot::accum += delta;
         PlayerObject::update(delta);
+    }
+
+    // os pulos simulados nao entram nas estatisticas
+    void incrementJumps() {
+        if (static_cast<PlayerObject*>(this) == bot::fake) return;
+        PlayerObject::incrementJumps();
     }
 };
 
@@ -885,9 +957,11 @@ class $modify(PlayLayer) {
     bool init(GJGameLevel* level, bool a, bool b) {
         bot::fake = nullptr;
         bot::line = nullptr;
+        bot::info = nullptr;
         bot::cells.clear();
         bot::endX = 0.f;
         bot::ranBot = false;
+        bot::deathAt = bot::deathRoute = -1.f;
         bot::loadSettings();
         if (!PlayLayer::init(level, a, b)) return false;
 
@@ -897,6 +971,11 @@ class $modify(PlayLayer) {
         m_objectLayer->addChild(bot::fake);
         bot::line = CCDrawNode::create();
         m_objectLayer->addChild(bot::line, 1000);
+        bot::info = CCLabelBMFont::create("", "bigFont.fnt");
+        bot::info->setScale(0.3f);
+        bot::info->setOpacity(180);
+        bot::info->setPosition(ccp(CCDirector::sharedDirector()->getWinSize().width / 2.f, 10.f));
+        this->addChild(bot::info, 1000);
         return true;
     }
 
@@ -936,6 +1015,7 @@ class $modify(PlayLayer) {
     void onQuit() {
         bot::fake = nullptr;
         bot::line = nullptr;
+        bot::info = nullptr;
         bot::cells.clear();
         bot::endX = 0.f;
         bot::reset();
